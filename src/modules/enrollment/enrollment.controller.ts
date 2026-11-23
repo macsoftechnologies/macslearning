@@ -59,7 +59,10 @@ export class EnrollmentController {
     @Query('programId') programId: string,
     @Query('studentId') queryStudentId?: string,
   ) {
-    const studentId = req.user.role === 'STUDENT' ? req.user.userId : queryStudentId || req.user.userId;
+    const studentId =
+      req.user.userType === 'STUDENT' || req.user.role === 'STUDENT'
+        ? req.user.userId
+        : queryStudentId || req.user.userId;
     return this.enrollmentService.getMyProgramCourses(
       studentId,
       req.user.organizationId,

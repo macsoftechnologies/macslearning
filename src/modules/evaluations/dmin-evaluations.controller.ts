@@ -29,6 +29,7 @@ export class DMinEvaluationsController {
       studentId,
       programId: query.programId,
       status: query.status,
+      regionId: query.regionId,
     });
   }
 

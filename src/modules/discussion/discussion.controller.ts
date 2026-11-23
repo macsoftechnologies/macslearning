@@ -120,6 +120,8 @@ export class DiscussionController {
     return this.discussionService.getThreadMessages(
       req.user.organizationId,
       threadId,
+      req.user.userId || req.user.id,
+      req.user.userType,
     );
   }
 

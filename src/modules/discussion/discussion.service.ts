@@ -392,14 +392,42 @@ export class DiscussionService {
   }
 
   // Get messages for any thread (1:1, Batch Group, or Course Group)
-  async getThreadMessages(organizationId: string, threadId: string) {
+  async getThreadMessages(
+    organizationId: string,
+    threadId: string,
+    userId?: string,
+    userType?: string,
+  ) {
     const thread = await this.threadRepository.findOne({ where: { id: threadId, organizationId, isDeleted: false } });
     if (!thread) throw new NotFoundException('Thread not found');
 
-    const replies = await this.replyRepository.find({
+    let replies = await this.replyRepository.find({
       where: { threadId, organizationId, isDeleted: false },
       order: { createdAt: 'ASC' },
     });
+
+    // If student in group chat: new students start fresh (only see messages from when they enrolled forward)
+    // while returning students who enrolled earlier see their complete conversation history!
+    if (userType === 'STUDENT' && userId && (thread.threadType === 'COURSE_GROUP' || thread.threadType === 'BATCH_GROUP')) {
+      try {
+        const enrollment = await this.enrollmentRepository.findOne({
+          where: [
+            { organizationId, studentId: userId, courseId: thread.courseId },
+            { organizationId, studentId: userId, batchId: thread.batchId },
+            { organizationId, studentId: userId },
+          ],
+          order: { createdAt: 'DESC' },
+        });
+
+        if (enrollment?.createdAt) {
+          const joinTime = new Date(enrollment.createdAt).getTime();
+          replies = replies.filter((r) => {
+            if (r.authorId === 'SYSTEM') return true;
+            return new Date(r.createdAt).getTime() >= joinTime;
+          });
+        }
+      } catch (err) {}
+    }
 
     const authorIds = Array.from(new Set(replies.map(r => r.authorId).filter(id => id !== 'SYSTEM')));
     if (thread.authorId && thread.authorId !== 'SYSTEM') authorIds.push(thread.authorId);

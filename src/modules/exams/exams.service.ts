@@ -807,13 +807,17 @@ export class ExamsService {
     ])];
     const courseIdsFromVideo = videoQuizAnswers.map(a => a.courseId).filter(Boolean);
 
-    const [exams, students, rawEnrollments, questions, rawCourses] = await Promise.all([
+    const [exams, students, rawEnrollments, questions, rawCourses, rawRegions] = await Promise.all([
       examIds.length ? this.examRepository.find({ where: { id: In(examIds), organizationId } }) : [],
       studentIds.length ? this.userRepository.find({ where: { id: In(studentIds), organizationId } }) : [],
       studentIds.length ? this.enrollmentRepository.find({ where: { studentId: In(studentIds), organizationId }, relations: { batch: true } }) : [],
       examIds.length ? this.questionRepository.find({ where: { examId: In(examIds), organizationId, isDeleted: false } }) : [],
       this.courseRepository.find({ where: { organizationId } }),
+      this.userRepository.manager.query('SELECT id, name FROM regions WHERE orgId = ?', [organizationId]),
     ]);
+
+    const regionMap = new Map<string, string>();
+    (rawRegions || []).forEach((r: any) => regionMap.set(String(r.id), r.name));
 
     const examMap = new Map<string, Exam>();
     exams.forEach(e => examMap.set(String(e.id), e));
@@ -894,7 +898,10 @@ export class ExamsService {
           id: student?.id || attempt.studentId,
           fullName: student?.fullName || 'Student',
           email: student?.email || '',
+          regionId: student?.regionId || null,
+          regionName: student?.regionId ? regionMap.get(String(student.regionId)) || null : null,
         },
+        regionName: student?.regionId ? regionMap.get(String(student.regionId)) || null : null,
         batch: enrollment?.batch ? {
           id: enrollment.batch.id,
           name: enrollment.batch.name,
@@ -941,7 +948,10 @@ export class ExamsService {
           id: student?.id || vqa.studentId,
           fullName: student?.fullName || 'Student',
           email: student?.email || '',
+          regionId: student?.regionId || null,
+          regionName: student?.regionId ? regionMap.get(String(student.regionId)) || null : null,
         },
+        regionName: student?.regionId ? regionMap.get(String(student.regionId)) || null : null,
         batch: enrollment?.batch ? {
           id: enrollment.batch.id,
           name: enrollment.batch.name,
@@ -949,7 +959,11 @@ export class ExamsService {
       };
     });
 
-    return [...examResults, ...videoQuizResults].sort((a, b) => new Date(b.submittedAt).getTime() - new Date(a.submittedAt).getTime());
+    let combined = [...examResults, ...videoQuizResults].sort((a, b) => new Date(b.submittedAt).getTime() - new Date(a.submittedAt).getTime());
+    if (query?.regionId) {
+      combined = combined.filter((item: any) => item.student?.regionId === query.regionId);
+    }
+    return combined;
   }
 
   async publishAttempt(

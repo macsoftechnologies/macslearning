@@ -11,8 +11,12 @@ export class AcademicBatchesController {
 
   @Get()
   @Roles('SUPER_ADMIN', 'ORG_USER', 'FACULTY', 'STUDENT')
-  findAll(@Request() req: any, @Query('programId') programId?: string) {
-    return this.batchesService.findAll(req.user.organizationId, programId);
+  findAll(
+    @Request() req: any,
+    @Query('programId') programId?: string,
+    @Query('regionId') regionId?: string,
+  ) {
+    return this.batchesService.findAll(req.user.organizationId, programId, regionId);
   }
 
   @Get(':id')

@@ -13,10 +13,36 @@ export class AcademicBatchesService {
     private readonly threadRepository: Repository<Thread>,
   ) {}
 
-  async findAll(organizationId: string, programId?: string): Promise<AcademicBatch[]> {
+  async findAll(organizationId: string, programId?: string, regionId?: string): Promise<AcademicBatch[]> {
     const where: any = { organizationId };
     if (programId) where.programId = programId;
-    return this.batchRepository.find({ where, order: { createdAt: 'DESC' } });
+    const batches = await this.batchRepository.find({ where, order: { createdAt: 'DESC' } });
+
+    if (!regionId) {
+      return batches;
+    }
+
+    try {
+      const regionRows = await this.batchRepository.manager.query(
+        `SELECT name FROM regions WHERE id = ?`,
+        [regionId],
+      );
+      const regName = regionRows?.[0]?.name?.toLowerCase();
+
+      const enrollmentsWithRegion = await this.batchRepository.manager.query(
+        `SELECT DISTINCT e.batchId FROM enrollments e JOIN users u ON u.id = e.studentId WHERE e.organizationId = ? AND u.regionId = ? AND e.batchId IS NOT NULL`,
+        [organizationId, regionId],
+      );
+      const batchIdSet = new Set(enrollmentsWithRegion.map((r: any) => r.batchId));
+
+      return batches.filter((b) => {
+        if (batchIdSet.has(b.id)) return true;
+        if (regName && b.name.toLowerCase().includes(regName)) return true;
+        return false;
+      });
+    } catch (e) {
+      return batches;
+    }
   }
 
   async findOne(id: string, organizationId?: string): Promise<AcademicBatch> {

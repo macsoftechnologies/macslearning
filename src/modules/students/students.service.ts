@@ -4,7 +4,52 @@ import {
   BadRequestException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository, DataSource, In } from 'typeorm';
+import { Repository, DataSource, In, IsNull } from 'typeorm';
+
+export function getProgramShortcut(name: string, degreeTitle?: string): string {
+  const str = `${degreeTitle || ''} ${name || ''}`.trim();
+  if (/doctor\s*of\s*ministry|d\.?min/i.test(str)) return 'D.Min';
+  if (/b\.?th\s*upgrader/i.test(str)) return 'M.Div (Upgrader)';
+  if (/master\s*of\s*divinity|m\.?div/i.test(str)) return 'M.Div';
+  if (/master\s*of\s*arts|ma-bs|biblical\s*studies/i.test(str)) return 'MA-BS';
+  const acronym = name.replace(/[^A-Za-z]/g, ' ').split(/\s+/).filter(Boolean).map(w => w[0]?.toUpperCase()).join('');
+  return acronym.length >= 2 ? acronym : name.substring(0, 6).toUpperCase();
+}
+
+export function getCountryCode(countryStr?: string): string {
+  if (!countryStr || typeof countryStr !== 'string') return 'IND';
+  const c = countryStr.trim().toLowerCase();
+  if (c.includes('india') || c === 'in' || c === 'ind') return 'IND';
+  if (c.includes('united states') || c.includes('usa') || c === 'us' || c.includes('america')) return 'USA';
+  if (c.includes('united kingdom') || c.includes('uk') || c === 'gbr' || c.includes('britain') || c.includes('england')) return 'GBR';
+  if (c.includes('kenya') || c === 'ken') return 'KEN';
+  if (c.includes('nigeria') || c === 'nga') return 'NGA';
+  if (c.includes('philippines') || c === 'phl') return 'PHL';
+  if (c.includes('canada') || c === 'can') return 'CAN';
+  if (c.includes('australia') || c === 'aus') return 'AUS';
+  if (c.includes('singapore') || c === 'sgp') return 'SGP';
+  if (c.includes('south africa') || c === 'zaf') return 'ZAF';
+  if (c.includes('ghana') || c === 'gha') return 'GHA';
+  if (c.includes('malaysia') || c === 'mys') return 'MYS';
+  if (c.includes('germany') || c === 'deu') return 'DEU';
+  if (c.includes('korea') || c === 'kor') return 'KOR';
+  if (c.includes('nepal') || c === 'npl') return 'NPL';
+  if (c.includes('sri lanka') || c === 'lka') return 'LKA';
+  if (c.includes('myanmar') || c === 'mmr') return 'MMR';
+  if (c.includes('uae') || c.includes('emirates') || c === 'are') return 'ARE';
+  const clean = countryStr.replace(/[^A-Za-z]/g, '').toUpperCase();
+  return clean.length === 3 ? clean : (clean.length > 3 ? clean.substring(0, 3) : 'GLB');
+}
+
+export function computeStandardBatchName(programName: string, degreeTitle: string | undefined, countryStr: string | undefined, ataStatus: string | undefined, date = new Date()): string {
+  const progShortcut = getProgramShortcut(programName, degreeTitle);
+  const countryCode = getCountryCode(countryStr);
+  const track = (ataStatus === 'ATA') ? 'ATA' : 'NON-ATA';
+  const currentMonth = date.getMonth();
+  const year = date.getFullYear();
+  const season = (currentMonth >= 3 && currentMonth <= 7) ? 'Apr - Aug' : 'Sep - Mar';
+  return `${progShortcut} - ${countryCode} - ${track} - ${season} ${year} Batch`;
+}
 import { PaginationQueryDto } from '../../common/dto/pagination.dto';
 import { createPaginatedResponse } from '../../common/utils/pagination.util';
 import { User } from '../users/entities/user.entity';
@@ -23,6 +68,7 @@ import { AcademicBatch } from '../transcripts/entities/academic-batch.entity';
 import { Semester } from '../semesters/entities/semester.entity';
 import { OfflineGrade } from '../manual-grades/entities/offline-grade.entity';
 import { StudentProfile } from './entities/student-profile.entity';
+import { RegionConfig } from '../regions/entities/region-config.entity';
 import { EnrollmentService } from '../enrollment/enrollment.service';
 
 @Injectable()
@@ -48,12 +94,12 @@ export class StudentsService {
   ) {}
 
   async getAllStudents(organizationId: string, queryDto: any) {
-    const { page = 1, limit = 10, search, track } = queryDto;
+    const { page = 1, limit = 10, search, track, regionId } = queryDto;
     const skip = (page - 1) * limit;
 
     const queryBuilder = this.userRepository
       .createQueryBuilder('user')
-      .leftJoin(Region, 'region', 'region.id = user.regionId')
+      .leftJoinAndMapOne('user.region', Region, 'region', 'region.id = user.regionId')
       .leftJoinAndSelect('user.studentProfile', 'sp')
       .where('user.organizationId = :organizationId', { organizationId })
       .andWhere('user.userType = :userType', { userType: 'STUDENT' })
@@ -64,6 +110,10 @@ export class StudentsService {
         '(user.fullName LIKE :search OR user.email LIKE :search)',
         { search: `%${search}%` },
       );
+    }
+
+    if (regionId) {
+      queryBuilder.andWhere('user.regionId = :regionId', { regionId });
     }
 
     if (track === 'ATA') {
@@ -202,7 +252,7 @@ export class StudentsService {
       student.registrationId = updateData.registrationId ? updateData.registrationId.trim() : null;
     }
 
-    const userUpdateFields = ['fullName', 'mobile', 'regionId', 'ataStatus', 'registrationId'];
+    const userUpdateFields = ['fullName', 'mobile', 'regionId', 'ataStatus', 'registrationId', 'programId', 'batchId'];
     const userPayload: any = {};
     const incomingCustomProfile: any = {};
 
@@ -260,12 +310,12 @@ export class StudentsService {
   }
 
   async getPendingStudents(organizationId: string, queryDto: any) {
-    const { page = 1, limit = 10, search } = queryDto;
+    const { page = 1, limit = 10, search, regionId } = queryDto;
     const skip = (page - 1) * limit;
 
     const queryBuilder = this.userRepository
       .createQueryBuilder('user')
-      .leftJoin(Region, 'region', 'region.id = user.regionId')
+      .leftJoinAndMapOne('user.region', Region, 'region', 'region.id = user.regionId')
       .leftJoinAndSelect('user.studentProfile', 'sp')
       .where('user.organizationId = :organizationId', { organizationId })
       .andWhere('user.userType = :userType', { userType: 'STUDENT' })
@@ -277,6 +327,10 @@ export class StudentsService {
         '(user.fullName LIKE :search OR user.email LIKE :search)',
         { search: `%${search}%` },
       );
+    }
+
+    if (regionId) {
+      queryBuilder.andWhere('user.regionId = :regionId', { regionId });
     }
 
     const [users, totalItems] = await queryBuilder
@@ -412,15 +466,146 @@ export class StudentsService {
       }
     }
 
-    // If an explicit batchId was manually provided by admin (e.g. manual offline enrollment):
+    // Auto-resolve or create cohort batch for student upon admission approval
+    let targetBatch: AcademicBatch | null = null;
     if (approvalData?.batchId && !approvalData.batchId.startsWith('auto:') && approvalData.batchId !== 'deferred') {
-      student.batchId = approvalData.batchId;
+      targetBatch = await this.batchRepository.findOne({
+        where: { id: approvalData.batchId, organizationId: student.organizationId },
+      });
+    }
+
+    if (!targetBatch && student.programId) {
+      const program = await this.programRepository.findOne({
+        where: { id: student.programId },
+      });
+
+      let rawCp: any = student.customProfile;
+      while (typeof rawCp === 'string') {
+        try { rawCp = JSON.parse(rawCp); } catch (e) { break; }
+      }
+
+      const countryStr = rawCp?.countryLivingIn || rawCp?.countryOfCitizenship || (student as any).region?.name;
+      const ataTrack = (student.ataStatus === 'ATA' || rawCp?.ataStatus === 'ATA') ? 'ATA' : 'NON-ATA';
+      const computedName = computeStandardBatchName(program?.name || '', program?.degreeTitle, countryStr, ataTrack);
+
+      const defaultBatchName =
+        (approvalData as any)?.autoBatchName?.replace(/\s*\(Auto\)/i, '').trim() ||
+        computedName;
+
+      targetBatch = await this.batchRepository.findOne({
+        where: [
+          {
+            name: defaultBatchName,
+            organizationId: student.organizationId,
+            programId: student.programId,
+          },
+          {
+            name: computedName,
+            organizationId: student.organizationId,
+            programId: student.programId,
+          },
+        ],
+        order: { createdAt: 'DESC' },
+      });
+
+      if (!targetBatch) {
+        // First student in this cohort: create on-demand
+        const now = new Date();
+
+        // Calculate duration: customDurationYears for Country if available, else original program duration
+        let durationYears = program?.maxDurationYears || 3;
+        try {
+          const regionConfigRepo = this.dataSource.getRepository(RegionConfig);
+          const regConfig = await regionConfigRepo.findOne({
+            where: [
+              { programId: student.programId, regionName: countryStr, organizationId: student.organizationId },
+              { programId: student.programId, regionName: countryStr },
+            ],
+          });
+          if (regConfig && regConfig.customDurationYears) {
+            durationYears = regConfig.customDurationYears;
+          }
+        } catch (e) {}
+
+        const endDate = new Date(now);
+        endDate.setFullYear(endDate.getFullYear() + durationYears);
+        endDate.setDate(endDate.getDate() - 1);
+
+        targetBatch = this.batchRepository.create({
+          organizationId: student.organizationId,
+          programId: student.programId,
+          name: defaultBatchName,
+          degreeName: program?.name || 'Degree Program',
+          totalSemesters: program?.totalSemesters || 1,
+          totalCreditsRequired: 0,
+          courseMappings: [],
+          startDate: now,
+          endDate: endDate,
+          status: 'ACTIVE',
+          currentEnrolledCount: 1,
+        });
+        targetBatch = await this.batchRepository.save(targetBatch);
+
+        try {
+          const threadRepo = this.dataSource.getRepository('Thread');
+          const group = threadRepo.create({
+            organizationId: student.organizationId,
+            threadType: 'BATCH_GROUP',
+            batchId: targetBatch.id,
+            title: `${targetBatch.name} Cohort Discussion`,
+            content: `Welcome to the official cohort group for ${targetBatch.name}!`,
+            lastMessage: 'Welcome to your cohort discussion group!',
+            lastMessageAt: new Date(),
+          });
+          await threadRepo.save(group);
+        } catch (e) {}
+      } else {
+        targetBatch.currentEnrolledCount = (targetBatch.currentEnrolledCount || 0) + 1;
+        await this.batchRepository.save(targetBatch);
+      }
+    }
+
+    if (targetBatch) {
+      student.batchId = targetBatch.id;
     } else {
       student.batchId = null as any;
       student.semesterId = null as any;
     }
 
     await this.userRepository.save(student);
+
+    // Ensure program-level enrollment record exists
+    if (student.programId) {
+      try {
+        let progEnroll = await this.enrollmentRepository.findOne({
+          where: {
+            studentId: student.id,
+            programId: student.programId,
+            courseId: IsNull(),
+          },
+        });
+        if (!progEnroll) {
+          progEnroll = this.enrollmentRepository.create({
+            organizationId: student.organizationId,
+            studentId: student.id,
+            programId: student.programId,
+            batchId: targetBatch?.id || student.batchId,
+            status: 'ACTIVE',
+            paymentStatus: 'PAID',
+            source: 'ADMIN_ENROLL',
+            createdAt: new Date(),
+            updatedAt: new Date(),
+          });
+          await this.enrollmentRepository.save(progEnroll);
+        } else if (targetBatch) {
+          progEnroll.batchId = targetBatch.id;
+          progEnroll.status = 'ACTIVE';
+          await this.enrollmentRepository.save(progEnroll);
+        }
+      } catch (err: any) {
+        console.warn(`Program enrollment sync skipped: ${err.message}`);
+      }
+    }
 
     return { message: 'Student admission approved successfully. Cohort and courses will be assigned upon first course purchase.', student };
   }
@@ -473,6 +658,9 @@ export class StudentsService {
         email: true,
         mobile: true,
         status: true,
+        programId: true,
+        batchId: true,
+        semesterId: true,
         ataStatus: true,
         interviewStatus: true,
         interviewDetails: true,
@@ -522,6 +710,96 @@ export class StudentsService {
         });
         if (region) {
           (student as any).regionId = { id: region.id, name: (region as any).name };
+        }
+      } catch (e) {}
+    }
+
+    // Ensure active student with program has an assigned cohort batch
+    if (student.status === 'ACTIVE' && student.programId && !student.batchId) {
+      try {
+        const prog = await this.programRepository.findOne({ where: { id: student.programId } });
+        const countryStr = (student.customProfile as any)?.countryLivingIn || (student.customProfile as any)?.countryOfCitizenship || (student as any).region?.name;
+        const ataTrack = (student.ataStatus === 'ATA' || (student.customProfile as any)?.ataStatus === 'ATA') ? 'ATA' : 'NON-ATA';
+        const standardBatchName = computeStandardBatchName(prog?.name || '', prog?.degreeTitle, countryStr, ataTrack);
+
+        let activeBatch = await this.batchRepository.findOne({
+          where: [
+            { name: standardBatchName, programId: student.programId, organizationId },
+            { programId: student.programId, organizationId, status: In(['ACTIVE', 'UPCOMING']) },
+          ],
+          order: { createdAt: 'DESC' },
+        });
+
+        // Calculate duration: customDurationYears for Country if available, else original program duration
+        let durationYears = prog?.maxDurationYears || 3;
+        try {
+          const regionConfigRepo = this.dataSource.getRepository(RegionConfig);
+          const regConfig = await regionConfigRepo.findOne({
+            where: [
+              { programId: student.programId, regionName: countryStr, organizationId },
+              { programId: student.programId, regionName: countryStr },
+            ],
+          });
+          if (regConfig && regConfig.customDurationYears) {
+            durationYears = regConfig.customDurationYears;
+          }
+        } catch (e) {}
+
+        if (!activeBatch) {
+          const now = new Date();
+          const endDate = new Date(now);
+          endDate.setFullYear(endDate.getFullYear() + durationYears);
+          endDate.setDate(endDate.getDate() - 1);
+
+          activeBatch = this.batchRepository.create({
+            organizationId,
+            programId: student.programId,
+            name: standardBatchName,
+            degreeName: prog?.name || 'Degree Program',
+            totalSemesters: prog?.totalSemesters || 1,
+            totalCreditsRequired: 0,
+            courseMappings: [],
+            startDate: now,
+            endDate: endDate,
+            status: 'ACTIVE',
+            currentEnrolledCount: 1,
+          });
+          activeBatch = await this.batchRepository.save(activeBatch);
+        } else {
+          activeBatch.currentEnrolledCount = (activeBatch.currentEnrolledCount || 0) + 1;
+          if (!activeBatch.endDate) {
+            const sDate = activeBatch.startDate ? new Date(activeBatch.startDate) : new Date();
+            const eDate = new Date(sDate);
+            eDate.setFullYear(eDate.getFullYear() + durationYears);
+            eDate.setDate(eDate.getDate() - 1);
+            activeBatch.endDate = eDate;
+          }
+          await this.batchRepository.save(activeBatch);
+        }
+
+        student.batchId = activeBatch.id;
+        await this.userRepository.update({ id: studentId }, { batchId: activeBatch.id });
+
+        // Ensure program enrollment exists
+        let progEnroll = await this.enrollmentRepository.findOne({
+          where: { studentId: student.id, programId: student.programId, courseId: IsNull() },
+        });
+        if (!progEnroll) {
+          progEnroll = this.enrollmentRepository.create({
+            organizationId,
+            studentId: student.id,
+            programId: student.programId,
+            batchId: activeBatch.id,
+            status: 'ACTIVE',
+            paymentStatus: 'PAID',
+            source: 'ADMIN_ENROLL',
+            createdAt: new Date(),
+            updatedAt: new Date(),
+          });
+          await this.enrollmentRepository.save(progEnroll);
+        } else if (progEnroll.batchId !== activeBatch.id) {
+          progEnroll.batchId = activeBatch.id;
+          await this.enrollmentRepository.save(progEnroll);
         }
       } catch (e) {}
     }

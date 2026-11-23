@@ -18,6 +18,7 @@ import { AcademicBatch } from '../transcripts/entities/academic-batch.entity';
 import { Semester } from '../semesters/entities/semester.entity';
 import { RegionConfig } from '../regions/entities/region-config.entity';
 import { RegionCohort } from '../academic-batches/entities/batch.entity';
+import { User } from '../users/entities/user.entity';
 
 @Module({
   imports: [
@@ -34,6 +35,7 @@ import { RegionCohort } from '../academic-batches/entities/batch.entity';
       Semester,
       RegionConfig,
       RegionCohort,
+      User,
     ]),
 
     BullModule.registerQueue({

@@ -123,6 +123,9 @@ export class AuthService {
       organizationId: user.organizationId,
       orgExpiresAt: organization?.subscriptionConfig?.expiresAt,
       regionId: user.regionId,
+      programId: user.programId,
+      batchId: user.batchId,
+      ataStatus: user.ataStatus,
       permissions: user.modulePermissions,
     };
 
@@ -185,6 +188,10 @@ export class AuthService {
         userType: user.userType,
         organizationId: user.organizationId,
         regionId: user.regionId,
+        programId: user.programId,
+        batchId: user.batchId,
+        ataStatus: user.ataStatus,
+        customProfile: user.customProfile,
         organizationCode: organizationCode?.toUpperCase(),
         organizationSlug,
         organizationLoginUrl,
@@ -251,6 +258,9 @@ export class AuthService {
         organizationId: user.organizationId,
         orgExpiresAt: orgExpiresAt,
         regionId: user.regionId,
+        programId: user.programId,
+        batchId: user.batchId,
+        ataStatus: user.ataStatus,
         permissions: user.modulePermissions,
       };
 

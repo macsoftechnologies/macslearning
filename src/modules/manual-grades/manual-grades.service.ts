@@ -54,7 +54,7 @@ export class ManualGradesService {
     const students = await this.userRepository.createQueryBuilder('user')
       .where('user.id IN (:...studentIds)', { studentIds })
       .andWhere('user.organizationId = :organizationId', { organizationId })
-      .select(['user.id', 'user.fullName', 'user.email'])
+      .select(['user.id', 'user.fullName', 'user.email', 'user.regionId', 'user.registrationId'])
       .getMany();
 
     // 3. Get existing offline grades — filtered by organizationId and courseId
@@ -226,7 +226,10 @@ export class ManualGradesService {
           firstName: student?.fullName || 'Unknown Student',
           lastName: '',
           email: student?.email || '',
+          regionId: student?.regionId || null,
+          registrationId: student?.registrationId || null,
         },
+        regionId: student?.regionId || null,
         assignmentScore: ciaScoreWeighted, // CIA% Internal Assessment
         attendanceScore: attScoreWeighted,  // Attendance%
         finalExamScore: finalScoreWeighted, // Final Exam%

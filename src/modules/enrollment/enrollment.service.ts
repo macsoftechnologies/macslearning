@@ -18,6 +18,7 @@ import { User } from '../users/entities/user.entity';
 import { Program } from '../programs/entities/program.entity';
 import { AcademicBatch } from '../transcripts/entities/academic-batch.entity';
 import { Semester } from '../semesters/entities/semester.entity';
+import { Region } from '../regions/entities/region.entity';
 import { RegionConfig } from '../regions/entities/region-config.entity';
 import { RegionCohort } from '../academic-batches/entities/batch.entity';
 
@@ -43,6 +44,7 @@ export class EnrollmentService {
     @InjectRepository(Semester) private semesterRepository: Repository<Semester>,
     @InjectRepository(RegionConfig) private regionConfigRepository: Repository<RegionConfig>,
     @InjectRepository(RegionCohort) private regionCohortRepository: Repository<RegionCohort>,
+    @InjectRepository(User) private userRepository: Repository<User>,
     private notificationsService: NotificationsService,
   ) {}
 
@@ -53,6 +55,15 @@ export class EnrollmentService {
 
     regionId?: string,
   ) {
+    const student = await this.userRepository.findOne({
+      where: { id: studentId, organizationId },
+    });
+    if (student?.ataStatus === 'ATA') {
+      throw new BadRequestException(
+        'ATA accredited students cannot purchase standalone courses directly. Please enroll through your designated semester curriculum under My Program.',
+      );
+    }
+
     const course = await this.courseRepository.findOne({
       where: { id: courseId, organizationId },
     });
@@ -240,6 +251,56 @@ export class EnrollmentService {
     
     if (!courses.length) {
       throw new BadRequestException('No valid courses found for this program');
+    }
+
+    const student = await this.userRepository.findOne({
+      where: { id: studentId, organizationId },
+    });
+
+    // ATA Track Strict Enforcement: Validate that selected courses belong ONLY to active semester (or allowed backlogs)
+    if (student?.ataStatus === 'ATA') {
+      let cyclicProgress = await this.cyclicProgressRepository.findOne({
+        where: { organizationId, studentId, programId },
+      });
+
+      const activeSemesterNumber = cyclicProgress?.currentSemesterNumber || 1;
+      const currentCycleRound = cyclicProgress?.currentCycleRound || 1;
+      const backlogIds: string[] = cyclicProgress?.backlogCourseIds
+        ? (typeof cyclicProgress.backlogCourseIds === 'string'
+            ? JSON.parse(cyclicProgress.backlogCourseIds)
+            : cyclicProgress.backlogCourseIds)
+        : [];
+
+      // Fetch all semesters for this program
+      const semesters = await this.semesterRepository.find({
+        where: { organizationId, programId },
+        order: { createdAt: 'ASC' },
+      });
+
+      const activeSemester = semesters[activeSemesterNumber - 1] || semesters[0];
+
+      if (activeSemester) {
+        const mappings = await this.mappingRepository.find({
+          where: { organizationId, programId, semesterId: activeSemester.id },
+        });
+        const allowedCourseIds = new Set<string>(mappings.map((m) => m.courseId));
+
+        // If in cycle round > 1, backlogs can be re-taken
+        if (currentCycleRound > 1) {
+          for (const bId of backlogIds) {
+            allowedCourseIds.add(bId);
+          }
+        }
+
+        const semLabel = activeSemester.name || `Semester ${activeSemesterNumber}`;
+        for (const courseId of selectedCourseIds) {
+          if (!allowedCourseIds.has(courseId)) {
+            throw new BadRequestException(
+              `ATA Accreditation Guard: As an ATA student in ${semLabel}, you can only enroll in courses scheduled for this active term. Courses in future semesters are locked until cohort rollover.`,
+            );
+          }
+        }
+      }
     }
 
     // 2. Determine expiration and graduation date
@@ -488,6 +549,27 @@ export class EnrollmentService {
       }
     }
 
+    // 4b. Ensure student cyclic progress is initialized for this student and program
+    try {
+      let cyclicRecord = await this.cyclicProgressRepository.findOne({
+        where: { organizationId, studentId, programId },
+      });
+      if (!cyclicRecord) {
+        cyclicRecord = this.cyclicProgressRepository.create({
+          organizationId,
+          studentId,
+          programId,
+          batchId: autoBatchId,
+          currentCycleRound: 1,
+          currentSemesterNumber: 1,
+          passedCourseIds: JSON.stringify([]),
+          backlogCourseIds: JSON.stringify([]),
+          status: 'IN_PROGRESS',
+        });
+        await this.cyclicProgressRepository.save(cyclicRecord);
+      }
+    } catch (e) {}
+
     // 5. Notify student
     try {
       await this.notificationsService.createNotification(
@@ -572,12 +654,13 @@ export class EnrollmentService {
   }
 
   async getEnrollments(organizationId: string, queryDto: any) {
-    const { page = 1, limit = 10, search, batchId } = queryDto;
+    const { page = 1, limit = 10, search, batchId, regionId } = queryDto;
     const skip = (page - 1) * limit;
 
     const queryBuilder = this.enrollmentRepository
       .createQueryBuilder('enrollment')
       .leftJoinAndSelect('enrollment.student', 'student')
+      .leftJoinAndMapOne('student.region', Region, 'region', 'region.id = student.regionId')
       .leftJoinAndSelect('enrollment.batch', 'batch')
       .where('enrollment.organizationId = :organizationId', { organizationId });
 
@@ -585,9 +668,13 @@ export class EnrollmentService {
       queryBuilder.andWhere('enrollment.batchId = :batchId', { batchId });
     }
 
+    if (regionId) {
+      queryBuilder.andWhere('student.regionId = :regionId', { regionId });
+    }
+
     if (search) {
       queryBuilder.andWhere(
-        '(enrollment.paymentStatus LIKE :search OR enrollment.source LIKE :search)',
+        '(enrollment.paymentStatus LIKE :search OR enrollment.source LIKE :search OR student.fullName LIKE :search OR student.email LIKE :search)',
         { search: `%${search}%` },
       );
     }

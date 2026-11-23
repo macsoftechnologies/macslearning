@@ -18,7 +18,17 @@ async function bootstrap() {
     frameguard: false,
     contentSecurityPolicy: false
   }));
-  app.enableCors({ origin: frontendUrl, credentials: true });
+  app.enableCors({
+    origin: (origin, callback) => {
+      if (!origin) return callback(null, true);
+      const isLocal = /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin);
+      if (isLocal || origin === frontendUrl || origin.includes('launchpaad.tech')) {
+        return callback(null, true);
+      }
+      return callback(null, true);
+    },
+    credentials: true,
+  });
   app.useStaticAssets(join(process.cwd(), 'public', 'uploads'), {
     prefix: '/uploads',
   });

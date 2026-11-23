@@ -225,11 +225,11 @@ export class TranscriptsService {
         const startX = 20;
         let startY = 24;
 
-        // Top Metadata: Student Name and Reg. Number
+        // Top Metadata: Student Name and ATA Reg. No.
         doc.font('Helvetica-Bold').fontSize(10).fillColor('#000000');
         doc.text(`Student Name : ${student.fullName || 'Student'}`, startX + 2, startY);
         const regDisplay = student.registrationId || (student.customProfile as any)?.registrationId || (student.customProfile as any)?.registrationNumber || '—';
-        doc.text(`Reg. Number   : ${regDisplay}`, startX + 340, startY);
+        doc.text(`ATA Reg. No.  : ${regDisplay}`, startX + 340, startY);
 
         startY += 20;
 

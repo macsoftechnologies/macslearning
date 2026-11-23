@@ -39,4 +39,14 @@ export class PaginationQueryDto {
   @IsOptional()
   @IsString()
   filter?: string;
+
+  @ApiPropertyOptional({ description: 'Filter by regionId' })
+  @IsOptional()
+  @IsString()
+  regionId?: string;
+
+  @ApiPropertyOptional({ description: 'Filter by batchId' })
+  @IsOptional()
+  @IsString()
+  batchId?: string;
 }

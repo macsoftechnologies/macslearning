@@ -29,7 +29,7 @@ export class RegionsService {
 
   async findAll(orgId?: string, slug?: string, globalOnly?: boolean, localOnly?: boolean): Promise<Region[]> {
     if (globalOnly) {
-      return this.regionRepository.find({ where: { isGlobal: true } });
+      return this.regionRepository.find({ where: { isGlobal: true }, order: { name: 'ASC' } });
     }
 
     let targetOrgId = orgId;
@@ -38,26 +38,19 @@ export class RegionsService {
       if (org) targetOrgId = org.id;
     }
     
-    // Always include global regions when fetching for an org or if explicitly fetching global
     if (targetOrgId === 'GLOBAL') {
-      return this.regionRepository.find({ where: { isGlobal: true } });
+      return this.regionRepository.find({ where: { isGlobal: true }, order: { name: 'ASC' } });
     }
 
-    if (!targetOrgId) {
-      return this.regionRepository.find({ where: { isGlobal: true } });
+    if (targetOrgId) {
+      // Strictly return this organization's regions ONLY! (Never inject global or other org regions)
+      return this.regionRepository.find({
+        where: { orgId: targetOrgId },
+        order: { name: 'ASC' }
+      });
     }
 
-    if (localOnly) {
-      return this.regionRepository.find({ where: { orgId: targetOrgId } });
-    }
-
-    // Return both local regions and global regions
-    return this.regionRepository.find({
-      where: [
-        { orgId: targetOrgId },
-        { isGlobal: true }
-      ]
-    });
+    return [];
   }
 
   async findOne(id: string, orgId?: string): Promise<Region> {

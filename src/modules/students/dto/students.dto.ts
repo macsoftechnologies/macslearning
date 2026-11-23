@@ -7,6 +7,14 @@ export class UpdateStudentDto {
 
   @IsString()
   @IsOptional()
+  programId?: string;
+
+  @IsString()
+  @IsOptional()
+  batchId?: string;
+
+  @IsString()
+  @IsOptional()
   fullName?: string;
 
   @IsString()

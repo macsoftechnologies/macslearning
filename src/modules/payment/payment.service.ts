@@ -10,6 +10,7 @@ import { createPaginatedResponse } from '../../common/utils/pagination.util';
 import { User } from '../users/entities/user.entity';
 import { Course } from '../courses/entities/course.entity';
 import { Program } from '../programs/entities/program.entity';
+import { Region } from '../regions/entities/region.entity';
 
 @Injectable()
 export class PaymentService {
@@ -18,12 +19,13 @@ export class PaymentService {
   ) {}
 
   async getAllPayments(organizationId: string, queryDto: PaginationQueryDto) {
-    const { page = 1, limit = 10, search } = queryDto;
+    const { page = 1, limit = 10, search, regionId } = queryDto;
     const skip = (page - 1) * limit;
 
     const queryBuilder = this.paymentRepository
       .createQueryBuilder('payment')
       .leftJoin(User, 'student', 'student.id = payment.studentId')
+      .leftJoin(Region, 'region', 'region.id = student.regionId')
       .leftJoin(Course, 'course', 'course.id = payment.courseId')
       .leftJoin(Program, 'program', 'program.id = payment.programId')
       .where('payment.organizationId = :organizationId', { organizationId })
@@ -32,15 +34,21 @@ export class PaymentService {
         'student.id as student_id',
         'student.fullName as student_fullName',
         'student.email as student_email',
+        'student.regionId as student_regionId',
+        'region.name as student_regionName',
         'course.id as course_id',
         'course.title as course_title',
         'program.id as program_id',
         'program.name as program_name',
       ]);
 
+    if (regionId) {
+      queryBuilder.andWhere('student.regionId = :regionId', { regionId });
+    }
+
     if (search) {
       queryBuilder.andWhere(
-        '(payment.invoiceNumber LIKE :search OR payment.dummyPaymentId LIKE :search)',
+        '(payment.invoiceNumber LIKE :search OR payment.dummyPaymentId LIKE :search OR student.fullName LIKE :search OR student.email LIKE :search)',
         { search: `%${search}%` },
       );
     }
@@ -59,7 +67,10 @@ export class PaymentService {
         id: d.student_id,
         fullName: d.student_fullName,
         email: d.student_email,
+        regionId: d.student_regionId,
+        regionName: d.student_regionName,
       },
+      regionName: d.student_regionName,
       courseId: { _id: d.course_id, id: d.course_id, title: d.course_title },
       programId: { _id: d.program_id, id: d.program_id, name: d.program_name },
     }));

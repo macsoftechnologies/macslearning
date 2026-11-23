@@ -249,7 +249,7 @@ export class SemestersRolloverService {
       let resolvedOrgId = organizationId;
       let resolvedProgId = programId;
 
-      // 1. If programId or organizationId is missing, check enrollment
+      // 1. If programId or organizationId is missing, check enrollment, then check student user entity
       if (!resolvedProgId || !resolvedOrgId) {
         const enrollment = await this.enrollmentRepo.findOne({
           where: resolvedOrgId
@@ -260,6 +260,27 @@ export class SemestersRolloverService {
         if (enrollment) {
           if (!resolvedOrgId) resolvedOrgId = enrollment.organizationId;
           if (!resolvedProgId) resolvedProgId = enrollment.programId;
+        } else {
+          // Check student user entity for organizationId, programId, or customProfile.interestedCourse
+          try {
+            const studentUser = await this.enrollmentRepo.manager.query(
+              `SELECT organizationId, programId, customProfile FROM users WHERE id = ?`,
+              [studentId],
+            );
+            if (studentUser && studentUser[0]) {
+              if (!resolvedOrgId) resolvedOrgId = studentUser[0].organizationId;
+              if (!resolvedProgId) {
+                resolvedProgId = studentUser[0].programId;
+                if (!resolvedProgId && studentUser[0].customProfile) {
+                  let cp = studentUser[0].customProfile;
+                  while (typeof cp === 'string') {
+                    try { cp = JSON.parse(cp); } catch (e) { break; }
+                  }
+                  resolvedProgId = cp?.interestedCourse || null;
+                }
+              }
+            }
+          } catch (e) {}
         }
       }
 
@@ -274,12 +295,17 @@ export class SemestersRolloverService {
       });
 
       // 3. Find program info safely
-      const program = (resolvedProgId && resolvedOrgId)
-        ? await this.programRepo.findOne({
-            where: { id: resolvedProgId, organizationId: resolvedOrgId },
-          })
-        : (resolvedProgId ? await this.programRepo.findOne({ where: { id: resolvedProgId } }) : null);
-
+      let program: any = null;
+      if (resolvedProgId) {
+        program = await this.programRepo.findOne({
+          where: resolvedOrgId ? { id: resolvedProgId, organizationId: resolvedOrgId } : { id: resolvedProgId }
+        });
+        if (!program && resolvedOrgId) {
+          program = await this.programRepo.findOne({
+            where: { name: resolvedProgId, organizationId: resolvedOrgId }
+          });
+        }
+      }
 
       // Safe JSON parsing helper
       const parseIds = (raw: any): string[] => {
@@ -307,13 +333,22 @@ export class SemestersRolloverService {
         ? await this.courseRepo.find({ where: { organizationId: resolvedOrgId, id: In(backlogIds) } })
         : [];
 
+      const progName = program?.name || '';
+      const isDMin = /doctor\s*of\s*ministry|d\.?min/i.test(progName);
+      const isUpgrader = /upgrader|b\.?th/i.test(progName);
+      const isMA = /master\s*of\s*arts|\(biblical\s*studies\)/i.test(progName);
+      
+      const resolvedTotalSubjects = program?.totalSubjects ?? (isDMin ? 10 : ((isUpgrader || isMA) ? 20 : 30));
+      const resolvedTotalSemesters = program?.totalSemesters ?? (isDMin ? 1 : ((isUpgrader || isMA) ? 4 : 6));
+
       return {
         success: true,
         studentId,
-        programId: resolvedProgId || '',
-        programName: program?.name || 'Program',
-        totalSubjects: program?.totalSubjects || 30,
-        totalSemesters: program?.totalSemesters || 6,
+        programId: program?.id || resolvedProgId || '',
+        programName: progName || 'Program',
+        isDMin,
+        totalSubjects: resolvedTotalSubjects,
+        totalSemesters: resolvedTotalSemesters,
         currentSemesterIndex: progress?.currentSemesterNumber || 1,
         currentSemesterNumber: progress?.currentSemesterNumber || 1,
         currentCycleRound: progress?.currentCycleRound || 1,
