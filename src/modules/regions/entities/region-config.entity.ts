@@ -17,6 +17,9 @@ export class RegionConfig {
   @Column({ type: 'varchar' })
   programId: string;
 
+  @Column({ type: 'varchar', nullable: true })
+  regionId: string | null;
+
   @Column({ type: 'varchar' })
   regionName: string; // e.g., 'India', 'US'
 

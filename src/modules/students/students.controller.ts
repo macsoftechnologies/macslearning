@@ -1,6 +1,7 @@
 import {
   Controller,
   Get,
+  Post,
   Patch,
   Delete,
   Param,
@@ -26,6 +27,24 @@ export class StudentsController {
     private readonly enrollmentService: EnrollmentService,
     private readonly auditService: AuditService,
   ) {}
+
+  @Get('me/journey')
+  @Roles('STUDENT')
+  async getMyJourney(@Request() req: any) {
+    return this.studentsService.getStudentJourney(
+      req.user.organizationId,
+      req.user.userId,
+    );
+  }
+
+  @Get(':id/activity')
+  @Roles('ORG_USER', 'FACULTY')
+  async getStudentActivity(@Request() req: any, @Param('id') studentId: string) {
+    return this.studentsService.getStudentJourney(
+      req.user.organizationId,
+      studentId,
+    );
+  }
 
   @Get(':id/enrollments')
   @Roles('ORG_USER', 'FACULTY', 'STUDENT')
@@ -145,12 +164,15 @@ export class StudentsController {
   }
 
   @Patch(':id/confirm-interview')
+  @Roles('ORG_USER')
   async confirmInterview(
     @Request() req: any,
     @Param('id') studentId: string,
   ) {
-    const targetId = (req.user?.userType === 'STUDENT') ? req.user.userId : studentId;
-    return await this.studentsService.confirmInterview(targetId);
+    return await this.studentsService.confirmInterview(
+      studentId,
+      req.user.organizationId,
+    );
   }
 
   @Patch(':id/approve')
@@ -200,5 +222,15 @@ export class StudentsController {
       },
     });
     return result;
+  }
+}
+
+@Controller('students/public')
+export class StudentsPublicController {
+  constructor(private readonly studentsService: StudentsService) {}
+
+  @Post('confirm-interview')
+  async confirmInterviewByToken(@Body('token') token: string) {
+    return this.studentsService.confirmInterviewByToken(token);
   }
 }

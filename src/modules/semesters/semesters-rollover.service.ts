@@ -9,6 +9,13 @@ import { AssessmentResult } from '../results/entities/assessmentResult.entity';
 
 import { Program } from '../programs/entities/program.entity';
 import { Course } from '../courses/entities/course.entity';
+import {
+  computeSubjectResult,
+  computeSubjectResultsForCourse,
+  SubjectResult,
+} from '../../common/utils/subject-result.util';
+import { logStudentActivity } from '../../common/utils/activity-log.util';
+import { v4 as uuidv4 } from 'uuid';
 
 @Injectable()
 export class SemestersRolloverService {
@@ -123,9 +130,13 @@ export class SemestersRolloverService {
   }
 
   /**
-   * Execute manual semester close & rollover for an active semester
+   * Execute manual semester close & rollover for an active semester (A6)
    */
-  async executeSemesterRollover(organizationId: string, semesterId: string) {
+  async executeSemesterRollover(
+    organizationId: string,
+    semesterId: string,
+    adminId?: string,
+  ) {
     const semester = await this.semesterRepo.findOne({
       where: { id: semesterId, organizationId },
     });
@@ -137,7 +148,37 @@ export class SemestersRolloverService {
       ? await this.programRepo.findOne({ where: { id: semester.programId, organizationId } })
       : null;
 
-    const totalSemestersInCycle = program?.totalSemesters || 6;
+    const totalSemestersInCycle = program?.totalSemesters || 0;
+
+    // A5: Resolve semesterNumber
+    let targetSemesterNumber = semester.semesterNumber;
+    if (!targetSemesterNumber && semester.programId) {
+      const orderedSems = await this.semesterRepo.find({
+        where: { organizationId, programId: semester.programId },
+        order: { semesterNumber: 'ASC', createdAt: 'ASC' },
+      });
+      const idx = orderedSems.findIndex((s) => s.id === semester.id);
+      targetSemesterNumber = idx >= 0 ? idx + 1 : 1;
+    }
+    targetSemesterNumber = targetSemesterNumber || 1;
+
+    // A6: Allow closing a semester across different terms/cycles, but block duplicate close in the same term
+    // when no active students are currently in this semester awaiting rollover.
+    if (semester.closedAt && semester.programId) {
+      const activeInSem = await this.cyclicProgressRepo.count({
+        where: {
+          organizationId,
+          programId: semester.programId,
+          currentSemesterNumber: targetSemesterNumber,
+          status: 'IN_PROGRESS',
+        },
+      });
+      if (activeInSem === 0) {
+        throw new BadRequestException(
+          'This semester has already been closed for the current term (no active students remaining in this semester).',
+        );
+      }
+    }
 
     const mappings = await this.mappingRepo.find({
       where: { organizationId, semesterId },
@@ -146,97 +187,217 @@ export class SemestersRolloverService {
 
     // Find all active program enrollments
     const enrollments = await this.enrollmentRepo.find({
-      where: { organizationId, programId: semester.programId, status: 'ACTIVE' },
+      where: { organizationId, programId: semester.programId, status: In(['ACTIVE', 'COMPLETED']) },
     });
 
-    const studentIds = Array.from(new Set(enrollments.map((e) => e.studentId)));
-    const rolloverResults = [];
+    const allStudentIds = Array.from(new Set(enrollments.map((e) => e.studentId)));
 
-    for (const studentId of studentIds) {
-      let progress = await this.cyclicProgressRepo.findOne({
-        where: { organizationId, programId: semester.programId, studentId },
-      });
+    // Load all cyclic progress records for this program in bulk
+    const existingProgressList = allStudentIds.length
+      ? await this.cyclicProgressRepo.find({
+          where: { organizationId, programId: semester.programId, studentId: In(allStudentIds) },
+        })
+      : [];
+    const progressByStudent = new Map<string, StudentCyclicProgress>();
+    for (const p of existingProgressList) {
+      progressByStudent.set(p.studentId, p);
+    }
 
-      if (!progress) {
-        progress = this.cyclicProgressRepo.create({
-          organizationId,
-          programId: semester.programId,
-          studentId,
-          currentCycleRound: 1,
-          currentSemesterNumber: 1,
-          passedCourseIds: JSON.stringify([]),
-          backlogCourseIds: JSON.stringify([]),
-          status: 'IN_PROGRESS',
-        });
+    // L2: Track students already moved in the current term (last 30 days) so closing Sem 1 then Sem 2
+    // in the same term does not double-move the same student across two semesters.
+    const recentHistoryRows = allStudentIds.length
+      ? await this.semesterRepo.manager.query(
+          `SELECT studentId, MAX(closedAt) AS lastClosedAt
+           FROM student_semester_history
+           WHERE organizationId = ? AND programId = ? AND studentId IN (?)
+           GROUP BY studentId`,
+          [organizationId, semester.programId, allStudentIds],
+        )
+      : [];
+    const thirtyDaysAgoMs = Date.now() - 30 * 24 * 60 * 60 * 1000;
+    const movedRecentlySet = new Set<string>();
+    for (const row of recentHistoryRows || []) {
+      if (row.lastClosedAt && new Date(row.lastClosedAt).getTime() >= thirtyDaysAgoMs) {
+        movedRecentlySet.add(String(row.studentId));
       }
+    }
 
-      let passedList: string[] = progress.passedCourseIds ? JSON.parse(progress.passedCourseIds) : [];
-      let backlogList: string[] = progress.backlogCourseIds ? JSON.parse(progress.backlogCourseIds) : [];
+    // A6 & L2: Only process students whose currentSemesterNumber matches this semester AND who weren't already moved this term
+    const targetStudentIds = allStudentIds.filter((sid) => {
+      if (movedRecentlySet.has(String(sid))) return false;
+      const prog = progressByStudent.get(sid);
+      const curSemNum = prog?.currentSemesterNumber || 1;
+      return Number(curSemNum) === Number(targetSemesterNumber);
+    });
 
-      // Evaluate each course in this semester
-      for (const courseId of courseIds) {
-        if (!passedList.includes(courseId)) {
-          const res = await this.resultsRepo.findOne({
-            where: { organizationId, studentId, courseId },
-            order: { createdAt: 'DESC' },
+    // Track which courses each student actually bought/enrolled in
+    const enrolledCoursesByStudent = new Map<string, Set<string>>();
+    for (const e of enrollments) {
+      if (e.courseId) {
+        const set = enrolledCoursesByStudent.get(e.studentId) || new Set<string>();
+        set.add(String(e.courseId));
+        enrolledCoursesByStudent.set(e.studentId, set);
+      }
+    }
+
+    // Bulk compute A7 subject results per course across target students
+    const subjectResultsByCourse = new Map<string, Map<string, SubjectResult>>();
+    for (const courseId of courseIds) {
+      if (targetStudentIds.length > 0) {
+        const map = await computeSubjectResultsForCourse(
+          this.enrollmentRepo.manager,
+          organizationId,
+          targetStudentIds,
+          courseId,
+          semesterId,
+        );
+        subjectResultsByCourse.set(courseId, map);
+      }
+    }
+
+    const closedAt = new Date();
+    const rolloverResults: any[] = [];
+
+    await this.semesterRepo.manager.transaction(async (tx) => {
+      const semRepoTx = tx.getRepository(Semester);
+      const progressRepoTx = tx.getRepository(StudentCyclicProgress);
+      const enrollRepoTx = tx.getRepository(Enrollment);
+
+      for (const studentId of targetStudentIds) {
+        let progress = progressByStudent.get(studentId);
+        if (!progress) {
+          progress = progressRepoTx.create({
+            organizationId,
+            programId: semester.programId,
+            studentId,
+            currentCycleRound: 1,
+            currentSemesterNumber: 1,
+            passedCourseIds: JSON.stringify([]),
+            backlogCourseIds: JSON.stringify([]),
+            status: 'IN_PROGRESS',
           });
+        }
 
-          if (res && (res.isPassed || res.percentage >= (semester.passingPercentage || 50))) {
+        const prevSemNumber = progress.currentSemesterNumber || 1;
+        const prevCycleRound = progress.currentCycleRound || 1;
+
+        let passedList: string[] = progress.passedCourseIds ? JSON.parse(progress.passedCourseIds) : [];
+        let backlogList: string[] = progress.backlogCourseIds ? JSON.parse(progress.backlogCourseIds) : [];
+
+        const studentEnrolledCourses = enrolledCoursesByStudent.get(studentId) || new Set<string>();
+        const passedThisSem: string[] = [];
+        const failedThisSem: string[] = [];
+        const notTakenThisSem: string[] = [];
+
+        for (const courseId of courseIds) {
+          if (passedList.includes(courseId)) {
+            passedThisSem.push(courseId);
+            continue;
+          }
+
+          // A6: Only evaluate subjects the student was actually enrolled in; unbought = "not taken"
+          if (!studentEnrolledCourses.has(String(courseId))) {
+            notTakenThisSem.push(courseId);
+            continue;
+          }
+
+          const subjectRes = subjectResultsByCourse.get(courseId)?.get(studentId);
+          if (subjectRes?.passed) {
             passedList.push(courseId);
+            passedThisSem.push(courseId);
             backlogList = backlogList.filter((id) => id !== courseId);
+            await enrollRepoTx.update(
+              { organizationId, studentId, courseId, status: In(['ACTIVE', 'COMPLETED']) },
+              { status: 'COMPLETED' },
+            );
           } else {
+            failedThisSem.push(courseId);
             if (!backlogList.includes(courseId)) {
               backlogList.push(courseId);
             }
           }
         }
-      }
 
-      // Advance semester index
-      let newSemNumber = progress.currentSemesterNumber + 1;
-      let newCycleRound = progress.currentCycleRound;
-      let newStatus = progress.status;
+        // Advance semester index
+        let newSemNumber = prevSemNumber + 1;
+        let newCycleRound = prevCycleRound;
+        let newStatus = progress.status;
 
-      if (newSemNumber > totalSemestersInCycle) {
-        // Carousel completed full circle! Loop back to Semester 1 for Round 2 (Backlog clearance)
-        newSemNumber = 1;
-        newCycleRound += 1;
-        if (backlogList.length > 0) {
-          newStatus = 'CYCLE_REPEAT';
-        } else {
-          newStatus = 'COMPLETED';
+        if (newSemNumber > totalSemestersInCycle) {
+          newSemNumber = 1;
+          newCycleRound += 1;
+          if (backlogList.length > 0) {
+            newStatus = 'CYCLE_REPEAT';
+          } else {
+            newStatus = 'COMPLETED';
+          }
         }
+
+        progress.passedCourseIds = JSON.stringify(passedList);
+        progress.backlogCourseIds = JSON.stringify(backlogList);
+        progress.currentSemesterNumber = newSemNumber;
+        progress.currentCycleRound = newCycleRound;
+        progress.status = newStatus;
+
+        await progressRepoTx.save(progress);
+
+        await enrollRepoTx.update(
+          { organizationId, studentId, programId: semester.programId },
+          { currentSemesterIndex: newSemNumber },
+        );
+
+        await tx.query(
+          `INSERT INTO student_semester_history
+           (id, organizationId, studentId, programId, semesterId, semesterNumber, cycleRound, passedCourseIds, failedCourseIds, notTakenCourseIds, closedAt, closedBy)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            uuidv4(),
+            organizationId,
+            studentId,
+            semester.programId,
+            semester.id,
+            targetSemesterNumber,
+            prevCycleRound,
+            JSON.stringify(passedThisSem),
+            JSON.stringify(failedThisSem),
+            JSON.stringify(notTakenThisSem),
+            closedAt,
+            adminId || null,
+          ],
+        );
+
+        rolloverResults.push({
+          studentId,
+          previousSemester: prevSemNumber,
+          newSemesterNumber: newSemNumber,
+          cycleRound: newCycleRound,
+          passedCount: passedList.length,
+          backlogsCount: backlogList.length,
+          notTakenCount: notTakenThisSem.length,
+          status: newStatus,
+        });
+
+        await logStudentActivity(
+          tx,
+          organizationId,
+          studentId,
+          'SEMESTER_CLOSED',
+          `Semester ${targetSemesterNumber} closed: ${passedThisSem.length} passed, ${failedThisSem.length} backlog`,
+          { programId: semester.programId, semesterId: semester.id, cycleRound: prevCycleRound },
+          adminId || null,
+        );
       }
 
-      progress.passedCourseIds = JSON.stringify(passedList);
-      progress.backlogCourseIds = JSON.stringify(backlogList);
-      progress.currentSemesterNumber = newSemNumber;
-      progress.currentCycleRound = newCycleRound;
-      progress.status = newStatus;
-
-      await this.cyclicProgressRepo.save(progress);
-
-      // Sync enrollment currentSemesterIndex
-      await this.enrollmentRepo.update(
-        { organizationId, studentId, programId: semester.programId },
-        { currentSemesterIndex: newSemNumber }
+      await semRepoTx.update(
+        { id: semester.id, organizationId },
+        { closedAt, closedBy: adminId || (null as any) },
       );
-
-      rolloverResults.push({
-        studentId,
-        previousSemester: progress.currentSemesterNumber,
-        newSemesterNumber: newSemNumber,
-        cycleRound: newCycleRound,
-        passedCount: passedList.length,
-        backlogsCount: backlogList.length,
-        status: newStatus,
-      });
-    }
+    });
 
     return {
       success: true,
-      message: `Semester rollover executed successfully for ${studentIds.length} students.`,
-      processedCount: studentIds.length,
+      message: `Semester closed successfully for ${targetStudentIds.length} students in Semester ${targetSemesterNumber}.`,
+      processedCount: targetStudentIds.length,
       details: rolloverResults,
     };
   }
@@ -334,12 +495,9 @@ export class SemestersRolloverService {
         : [];
 
       const progName = program?.name || '';
-      const isDMin = /doctor\s*of\s*ministry|d\.?min/i.test(progName);
-      const isUpgrader = /upgrader|b\.?th/i.test(progName);
-      const isMA = /master\s*of\s*arts|\(biblical\s*studies\)/i.test(progName);
-      
-      const resolvedTotalSubjects = program?.totalSubjects ?? (isDMin ? 10 : ((isUpgrader || isMA) ? 20 : 30));
-      const resolvedTotalSemesters = program?.totalSemesters ?? (isDMin ? 1 : ((isUpgrader || isMA) ? 4 : 6));
+      const isDMin = program?.programType === 'THESIS_BASED' || /doctor\s*of\s*ministry|d\.?min/i.test(progName);
+      const resolvedTotalSubjects = program?.totalSubjects ?? 0;
+      const resolvedTotalSemesters = program?.totalSemesters ?? 0;
 
       return {
         success: true,
@@ -371,8 +529,8 @@ export class SemestersRolloverService {
         studentId,
         programId: programId || '',
         programName: 'Degree Program',
-        totalSubjects: 30,
-        totalSemesters: 6,
+        totalSubjects: 0,
+        totalSemesters: 0,
         currentSemesterIndex: 1,
         currentSemesterNumber: 1,
         currentCycleRound: 1,

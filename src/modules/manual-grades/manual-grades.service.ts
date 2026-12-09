@@ -1,11 +1,18 @@
 import { Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository, IsNull, In } from 'typeorm';
+import { Repository, IsNull, In, Not } from 'typeorm';
 import { OfflineGrade } from './entities/offline-grade.entity';
 import { Enrollment } from '../enrollment/entities/enrollment.entity';
 import { User } from '../users/entities/user.entity';
 import { AssessmentResult } from '../results/entities/assessmentResult.entity';
 import { Semester } from '../semesters/entities/semester.entity';
+import { assertFacultyCanGradeCourse } from '../../common/utils/faculty-auth.util';
+import {
+  calculateGradeLetter,
+  computeSubjectResult,
+  computeSubjectResultsForCourse,
+} from '../../common/utils/subject-result.util';
+import { logStudentActivity } from '../../common/utils/activity-log.util';
 
 @Injectable()
 export class ManualGradesService {
@@ -19,6 +26,15 @@ export class ManualGradesService {
     @InjectRepository(AssessmentResult)
     private readonly assessmentResultRepository: Repository<AssessmentResult>,
   ) {}
+
+  async assertFacultyAccess(user: any, organizationId: string, courseId: string) {
+    return assertFacultyCanGradeCourse(
+      this.enrollmentRepository.manager,
+      organizationId,
+      user,
+      courseId,
+    );
+  }
 
   private calculateGradeLetter(totalScore: number): string {
     if (totalScore >= 80) return 'A+';
@@ -57,168 +73,18 @@ export class ManualGradesService {
       .select(['user.id', 'user.fullName', 'user.email', 'user.regionId', 'user.registrationId'])
       .getMany();
 
-    // 3. Get existing offline grades — filtered by organizationId and courseId
-    const existingGrades = await this.offlineGradeRepository.createQueryBuilder('grade')
-      .where('grade.studentId IN (:...studentIds)', { studentIds })
-      .andWhere('grade.organizationId = :organizationId', { organizationId })
-      .andWhere('grade.courseId = :courseId', { courseId })
-      .orderBy('grade.updatedAt', 'DESC')
-      .getMany();
+    // 3. A7 & A8: Compute subject results via single shared helper
+    const subjectResultMap = await computeSubjectResultsForCourse(
+      this.enrollmentRepository.manager,
+      organizationId,
+      studentIds,
+      courseId,
+      semesterId,
+    );
 
-    // 4. Get In-Video Quiz Results (part of 65% CIA)
-    let videoQuizMap: Record<string, { total: number; correct: number }> = {};
-    try {
-      const vqList = await this.enrollmentRepository.manager.createQueryBuilder()
-        .select(['vqa.studentId as studentId', 'vqa.isCorrect as isCorrect', 'vqa.marks as marks'])
-        .from('videoquizanswers', 'vqa')
-        .innerJoin('lessons', 'l', 'l.id = vqa.lessonId')
-        .where('vqa.studentId IN (:...studentIds)', { studentIds })
-        .andWhere('vqa.organizationId = :organizationId', { organizationId })
-        .andWhere('l.courseId = :courseId', { courseId })
-        .getRawMany();
-
-      for (const v of vqList) {
-        if (!videoQuizMap[v.studentId]) videoQuizMap[v.studentId] = { total: 0, correct: 0 };
-        videoQuizMap[v.studentId].total += 1;
-        if (v.isCorrect) videoQuizMap[v.studentId].correct += 1;
-      }
-    } catch (e) {}
-
-    // 5. Get Online Assessment Results (Non-Final Exams vs Final Exam)
-    const onlineResults = await this.assessmentResultRepository.createQueryBuilder('result')
-      .leftJoin('exams', 'exam', 'exam.id = result.examId')
-      .where('result.studentId IN (:...studentIds)', { studentIds })
-      .andWhere('result.organizationId = :organizationId', { organizationId })
-      .andWhere('result.courseId = :courseId', { courseId })
-      .select([
-        'result.studentId as studentId',
-        'result.percentage as percentage',
-        'exam.isFinalExam as isFinalExam',
-      ])
-      .getRawMany();
-
-    const nonFinalExamMap: Record<string, { totalScorePct: number; count: number }> = {};
-    const finalExamOnlineMap: Record<string, number> = {};
-
-    for (const res of onlineResults) {
-      if (res.isFinalExam) {
-        finalExamOnlineMap[res.studentId] = Number(res.percentage) || 0;
-      } else {
-        if (!nonFinalExamMap[res.studentId]) nonFinalExamMap[res.studentId] = { totalScorePct: 0, count: 0 };
-        nonFinalExamMap[res.studentId].totalScorePct += Number(res.percentage) || 0;
-        nonFinalExamMap[res.studentId].count += 1;
-      }
-    }
-
-    // 6. Get Semester Weightage (dynamic per-program/semester)
-    let ciaWeight = 65; // Default: 65% CIA
-    let attWeight = 5;  // Default: 5% Attendance
-    let examWeight = 30; // Default: 30% Final Exam
-    if (semesterId) {
-      try {
-        const semester = await this.enrollmentRepository.manager.getRepository(Semester).findOne({ where: { id: semesterId } });
-        if (semester) {
-          ciaWeight = semester.internalWeightage ?? 65;
-          attWeight = semester.attendanceWeightage ?? 5;
-          examWeight = semester.finalExamWeightage ?? 30;
-        }
-      } catch (e) {}
-    }
-    const ciaFraction = ciaWeight / 100; // e.g., 0.65 or 0.55
-    const examFraction = examWeight / 100; // e.g., 0.30 or 0.40
-    const maxCiaAtt = ciaWeight + attWeight; // e.g., 70 or 60
-
-    // 7. Get Attendance Results (Weightage from Live Sessions)
-    let attendanceScoreMap: Record<string, number> = {};
-    try {
-      const liveSessions = await this.enrollmentRepository.manager.createQueryBuilder()
-        .select(['s.id as id', 's.attendeeStudentIds as attendeeStudentIds'])
-        .from('subject_live_sessions', 's')
-        .where('s.organizationId = :organizationId', { organizationId })
-        .andWhere('(s.courseId = :courseId OR s.batchId = :batchId)', { courseId, batchId })
-        .getRawMany();
-
-      for (const sid of studentIds) {
-        let attendedCount = 0;
-        for (const ls of liveSessions) {
-          try {
-            const arr = Array.isArray(ls.attendeeStudentIds) ? ls.attendeeStudentIds : JSON.parse(ls.attendeeStudentIds || '[]');
-            if (arr.includes(sid)) attendedCount += 1;
-          } catch (err) {}
-        }
-        // Max 5 live calls = 5 marks
-        attendanceScoreMap[sid] = Math.min(5, attendedCount);
-      }
-    } catch (e) {}
-
-    // 8. Combine using dynamic weightage: CIA% + Attendance% + Final Exam%
     const results = enrollments.map(enrollment => {
       const student = students.find(s => s.id === enrollment.studentId);
-      const grade = existingGrades.find(g => g.studentId === enrollment.studentId);
-
-      let assignmentScoreCiaAtt = grade?.assignmentScore !== undefined && grade?.assignmentScore !== null ? Number(grade.assignmentScore) : null;
-
-      // Auto-compute CIA + Attendance if not already manually saved
-      if (assignmentScoreCiaAtt === null) {
-        let internalPercentages: number[] = [];
-
-        // In-video quizzes percentage
-        const vq = videoQuizMap[enrollment.studentId];
-        if (vq && vq.total > 0) {
-          internalPercentages.push((vq.correct / vq.total) * 100);
-        }
-
-        // Non-final exams percentage
-        const nfe = nonFinalExamMap[enrollment.studentId];
-        if (nfe && nfe.count > 0) {
-          internalPercentages.push(nfe.totalScorePct / nfe.count);
-        }
-
-        let ciaComponent = 0;
-        if (internalPercentages.length > 0) {
-          const avgCiaPct = internalPercentages.reduce((a, b) => a + b, 0) / internalPercentages.length;
-          ciaComponent = (avgCiaPct * ciaFraction);
-        }
-
-        const attendanceComponent = attendanceScoreMap[enrollment.studentId] || 0;
-        assignmentScoreCiaAtt = Math.min(maxCiaAtt, Math.round((ciaComponent + attendanceComponent) * 100) / 100);
-      }
-
-      let finalExamScoreWeighted = grade?.finalExamScore !== undefined && grade?.finalExamScore !== null 
-        ? Number(grade.finalExamScore) 
-        : (finalExamOnlineMap[enrollment.studentId] !== undefined ? Math.round((finalExamOnlineMap[enrollment.studentId] * examFraction) * 100) / 100 : 0);
-
-      const totalScore = Math.min(100, Math.round((Number(assignmentScoreCiaAtt) + Number(finalExamScoreWeighted)) * 100) / 100);
-      const gradeLetter = this.calculateGradeLetter(totalScore);
-
-      let ciaScoreWeighted = grade?.assignmentScore !== undefined && grade?.assignmentScore !== null ? Number(grade.assignmentScore) : null;
-      let attScoreWeighted = grade?.attendanceScore !== undefined && grade?.attendanceScore !== null ? Number(grade.attendanceScore) : null;
-
-      if (ciaScoreWeighted === null) {
-        let internalPercentages: number[] = [];
-        const vq = videoQuizMap[enrollment.studentId];
-        if (vq && vq.total > 0) internalPercentages.push((vq.correct / vq.total) * 100);
-        const nfe = nonFinalExamMap[enrollment.studentId];
-        if (nfe && nfe.count > 0) internalPercentages.push(nfe.totalScorePct / nfe.count);
-
-        if (internalPercentages.length > 0) {
-          const avgCiaPct = internalPercentages.reduce((a, b) => a + b, 0) / internalPercentages.length;
-          ciaScoreWeighted = Math.min(ciaWeight, Math.round((avgCiaPct * ciaFraction) * 100) / 100);
-        } else {
-          ciaScoreWeighted = 0;
-        }
-      }
-
-      if (attScoreWeighted === null) {
-        attScoreWeighted = attendanceScoreMap[enrollment.studentId] !== undefined ? attendanceScoreMap[enrollment.studentId] : attWeight;
-      }
-
-      let finalScoreWeighted = grade?.finalExamScore !== undefined && grade?.finalExamScore !== null 
-        ? Number(grade.finalExamScore) 
-        : (finalExamOnlineMap[enrollment.studentId] !== undefined ? Math.round((finalExamOnlineMap[enrollment.studentId] * examFraction) * 100) / 100 : 0);
-
-      const calculatedTotal = Math.min(100, Math.round((Number(ciaScoreWeighted) + Number(attScoreWeighted) + Number(finalScoreWeighted)) * 100) / 100);
-      const calculatedGrade = this.calculateGradeLetter(calculatedTotal);
+      const sr = subjectResultMap.get(enrollment.studentId);
 
       return {
         studentId: enrollment.studentId,
@@ -230,13 +96,15 @@ export class ManualGradesService {
           registrationId: student?.registrationId || null,
         },
         regionId: student?.regionId || null,
-        assignmentScore: ciaScoreWeighted, // CIA% Internal Assessment
-        attendanceScore: attScoreWeighted,  // Attendance%
-        finalExamScore: finalScoreWeighted, // Final Exam%
-        totalScore: calculatedTotal,
-        grade: calculatedGrade,
-        isGraded: !!grade,
-        weightage: { cia: ciaWeight, attendance: attWeight, finalExam: examWeight },
+        assignmentScore: sr?.internalMarks ?? 0,
+        attendanceScore: sr?.attendanceMarks ?? 0,
+        finalExamScore: sr?.finalExamMarks ?? 0,
+        totalScore: sr?.totalScore ?? 0,
+        grade: sr?.grade ?? 'F',
+        passed: sr?.passed ?? false,
+        passingMarks: sr?.passingMarks ?? 0,
+        isGraded: sr?.hasOfflineGrade ?? false,
+        weightage: sr?.weightage ?? { cia: 0, attendance: 0, finalExam: 0 },
       };
     });
 
@@ -255,11 +123,30 @@ export class ManualGradesService {
       const totalScore = Math.min(100, Math.round((score65 + attScore5 + score30) * 100) / 100);
       const grade = this.calculateGradeLetter(totalScore);
 
-      // Find all existing records for this student and course
+      // A9: Resolve student's current cycleRound so retake grades do not overwrite earlier cycles
+      let cycleRound = Number(data.cycleRound) || 1;
+      if (!data.cycleRound && organizationId) {
+        try {
+          const cpRows = await this.enrollmentRepository.manager.query(
+            `SELECT scp.currentCycleRound
+             FROM student_cyclic_progress scp
+             INNER JOIN enrollments e ON e.programId = scp.programId AND e.studentId = scp.studentId
+             WHERE scp.organizationId = ? AND scp.studentId = ? AND e.courseId = ?
+             ORDER BY scp.updatedAt DESC LIMIT 1`,
+            [organizationId, studentId, courseId],
+          );
+          if (cpRows?.length) {
+            cycleRound = Number(cpRows[0].currentCycleRound) || 1;
+          }
+        } catch {}
+      }
+
+      // Find existing record for this student, course, and cycleRound (preserve history across cycles)
       const existingList = await this.offlineGradeRepository.find({
         where: {
           studentId,
           courseId,
+          cycleRound,
           ...(organizationId ? { organizationId } : {})
         },
         order: { updatedAt: 'DESC' }
@@ -269,21 +156,17 @@ export class ManualGradesService {
       const semVal = semesterId === 'all' || semesterId === 'none' || !semesterId ? null : semesterId;
 
       if (existingList.length > 0) {
-        const [primary, ...duplicates] = existingList;
+        const [primary] = existingList;
         primary.assignmentScore = score65;
         primary.attendanceScore = attScore5;
         primary.finalExamScore = score30;
         primary.totalScore = totalScore;
         primary.grade = grade;
+        primary.cycleRound = cycleRound;
         primary.academicBatchId = batchVal;
         primary.semesterId = semVal;
         if (organizationId) primary.organizationId = organizationId;
         results.push(await this.offlineGradeRepository.save(primary));
-
-        // Clean up any duplicate records from past tests
-        if (duplicates.length > 0) {
-          await this.offlineGradeRepository.remove(duplicates);
-        }
       } else {
         const newGrade = this.offlineGradeRepository.create({
           studentId,
@@ -296,8 +179,75 @@ export class ManualGradesService {
           finalExamScore: score30,
           totalScore,
           grade,
+          cycleRound,
         });
         results.push(await this.offlineGradeRepository.save(newGrade));
+      }
+
+      // A11: Log marks entry per student
+      if (organizationId) {
+        await logStudentActivity(
+          this.enrollmentRepository.manager,
+          organizationId,
+          studentId,
+          'MARKS_ENTERED',
+          `Marks entered for course (${totalScore}/100, Grade ${grade})`,
+          { courseId, totalScore, grade, cycleRound },
+          null,
+        );
+      }
+
+      // A7 & F1: Evaluate subject result using semester pass mark; complete course & check program completion
+      if (organizationId) {
+        try {
+          const subjectRes = await computeSubjectResult(
+            this.enrollmentRepository.manager,
+            organizationId,
+            studentId,
+            courseId,
+            semVal,
+          );
+          if (subjectRes?.passed) {
+            await this.enrollmentRepository.update(
+              { studentId, courseId, organizationId, status: In(['ACTIVE', 'COMPLETED']) },
+              { status: 'COMPLETED' },
+            );
+
+            const cEnrollment = await this.enrollmentRepository.findOne({
+              where: { studentId, courseId, organizationId },
+            });
+            if (cEnrollment?.programId) {
+              const programRows = await this.enrollmentRepository.manager.query(
+                `SELECT totalSubjects FROM programs WHERE id = ?`,
+                [cEnrollment.programId],
+              );
+              const totalSubjects = programRows?.[0]?.totalSubjects;
+              if (totalSubjects > 0) {
+                const completedCount = await this.enrollmentRepository.count({
+                  where: {
+                    studentId,
+                    programId: cEnrollment.programId,
+                    organizationId,
+                    status: 'COMPLETED',
+                    courseId: Not(IsNull()),
+                  },
+                });
+                if (completedCount >= totalSubjects) {
+                  await this.enrollmentRepository.update(
+                    {
+                      studentId,
+                      programId: cEnrollment.programId,
+                      organizationId,
+                      courseId: IsNull(),
+                      status: In(['ACTIVE', 'COMPLETED']),
+                    },
+                    { status: 'COMPLETED' },
+                  );
+                }
+              }
+            }
+          }
+        } catch {}
       }
     }
     return results;

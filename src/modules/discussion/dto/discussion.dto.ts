@@ -1,4 +1,4 @@
-import { IsNotEmpty, IsOptional, IsString } from 'class-validator';
+import { IsBoolean, IsNotEmpty, IsNumber, IsOptional, IsString } from 'class-validator';
 
 export class CreateThreadDto {
   @IsString()
@@ -12,6 +12,22 @@ export class CreateThreadDto {
   @IsOptional()
   @IsString()
   lessonId?: string;
+
+  @IsOptional()
+  @IsNumber()
+  videoTimeSeconds?: number;
+
+  @IsOptional()
+  @IsBoolean()
+  isPrivate?: boolean;
+
+  @IsOptional()
+  @IsBoolean()
+  isAnnouncement?: boolean;
+
+  @IsOptional()
+  @IsBoolean()
+  isPinned?: boolean;
 }
 
 export class AddReplyDto {

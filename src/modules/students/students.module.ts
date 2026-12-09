@@ -1,6 +1,6 @@
 import { Module } from '@nestjs/common';
 import { TypeOrmModule } from '@nestjs/typeorm';
-import { StudentsController } from './students.controller';
+import { StudentsController, StudentsPublicController } from './students.controller';
 import { StudentsService } from './students.service';
 import { UsersModule } from '../users/users.module';
 import { EnrollmentModule } from '../enrollment/enrollment.module';
@@ -43,7 +43,7 @@ import { StudentProfile } from './entities/student-profile.entity';
     EnrollmentModule,
     AuditModule,
   ],
-  controllers: [StudentsController],
+  controllers: [StudentsController, StudentsPublicController],
   providers: [StudentsService],
 })
 export class StudentsModule {}

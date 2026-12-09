@@ -50,6 +50,15 @@ export class Semester {
   @Column({ type: 'int', default: 25 })
   requiredInteractions: number;
 
+  @Column({ type: 'int', nullable: true })
+  semesterNumber: number;
+
+  @Column({ type: 'datetime', nullable: true })
+  closedAt: Date;
+
+  @Column({ type: 'varchar', nullable: true })
+  closedBy: string;
+
   @CreateDateColumn()
   createdAt: Date;
 

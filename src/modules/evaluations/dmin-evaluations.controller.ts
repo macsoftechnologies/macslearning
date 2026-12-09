@@ -23,8 +23,9 @@ export class DMinEvaluationsController {
   @Get()
   @Roles('SUPER_ADMIN', 'ORG_USER', 'FACULTY', 'STUDENT')
   async findAll(@Request() req: any, @Query() query: any) {
-    // If student, force filter to their own studentId
-    const studentId = req.user.role === 'STUDENT' ? req.user.studentId || req.user.id : query.studentId;
+    // If student, force filter to their own userId
+    const studentId =
+      req.user.userType === 'STUDENT' ? req.user.userId : query.studentId;
     return this.dminService.findAll(req.user.organizationId, {
       studentId,
       programId: query.programId,
@@ -36,14 +37,21 @@ export class DMinEvaluationsController {
   @Get(':id')
   @Roles('SUPER_ADMIN', 'ORG_USER', 'FACULTY', 'STUDENT')
   async findOne(@Request() req: any, @Param('id') id: string) {
-    return this.dminService.findOne(req.user.organizationId, id);
+    const studentId =
+      req.user.userType === 'STUDENT' ? req.user.userId : undefined;
+    return this.dminService.findOne(req.user.organizationId, id, studentId);
   }
 
   @Post()
   @Roles('STUDENT', 'ORG_USER', 'SUPER_ADMIN')
   async createSubmission(@Request() req: any, @Body() body: any) {
-    const studentId = req.user.role === 'STUDENT' ? req.user.studentId || req.user.id : body.studentId;
-    return this.dminService.createSubmission(req.user.organizationId, studentId, body);
+    const studentId =
+      req.user.userType === 'STUDENT' ? req.user.userId : body.studentId;
+    return this.dminService.createSubmission(
+      req.user.organizationId,
+      studentId,
+      body,
+    );
   }
 
   @Put(':id/evaluate')
@@ -53,8 +61,14 @@ export class DMinEvaluationsController {
     @Param('id') id: string,
     @Body() body: any,
   ) {
-    const reviewerId = req.user.id || req.user.userId;
-    return this.dminService.evaluateSubmission(req.user.organizationId, id, reviewerId, body);
+    const reviewerId = req.user.userId || req.user.id;
+    return this.dminService.evaluateSubmission(
+      req.user.organizationId,
+      id,
+      reviewerId,
+      body,
+      req.user,
+    );
   }
 
   @Delete(':id')

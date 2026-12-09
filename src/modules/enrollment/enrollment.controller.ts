@@ -27,11 +27,16 @@ export class EnrollmentController {
     @Request() req: any,
     @Param('courseId') courseId: string,
   ) {
+    const regionId = await this.enrollmentService.getStudentRegionId(
+      req.user.userId,
+      req.user.organizationId,
+      req.user.regionId,
+    );
     return this.enrollmentService.enrollStudent(
       req.user.userId,
       req.user.organizationId,
       courseId,
-      req.user.regionId,
+      regionId,
     );
   }
 
@@ -42,12 +47,17 @@ export class EnrollmentController {
     @Param('programId') programId: string,
     @Body() body: any,
   ) {
+    const regionId = await this.enrollmentService.getStudentRegionId(
+      req.user.userId,
+      req.user.organizationId,
+      req.user.regionId,
+    );
     return this.enrollmentService.enrollInProgram(
       req.user.userId,
       req.user.organizationId,
       programId,
       body.batchId,
-      req.user.regionId,
+      regionId,
       body.selectedCourseIds,
     );
   }
@@ -63,11 +73,16 @@ export class EnrollmentController {
       req.user.userType === 'STUDENT' || req.user.role === 'STUDENT'
         ? req.user.userId
         : queryStudentId || req.user.userId;
+    const regionId = await this.enrollmentService.getStudentRegionId(
+      studentId,
+      req.user.organizationId,
+      req.user.regionId,
+    );
     return this.enrollmentService.getMyProgramCourses(
       studentId,
       req.user.organizationId,
       programId,
-      req.user.regionId,
+      regionId,
     );
   }
 

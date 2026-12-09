@@ -2,6 +2,7 @@ import {
   Injectable,
   NotFoundException,
   BadRequestException,
+  ForbiddenException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository, In, Not, IsNull } from 'typeorm';
@@ -18,6 +19,10 @@ import { VideoQuiz } from '../content/entities/video-quiz.entity';
 import { VideoQuizAnswer } from '../content/entities/video-quiz-answer.entity';
 import { User } from '../users/entities/user.entity';
 import { Enrollment } from '../enrollment/entities/enrollment.entity';
+import { assertFacultyCanGradeCourse } from '../../common/utils/faculty-auth.util';
+import { assertAtaDeadlineNotExpired } from '../../common/utils/ata-deadline.util';
+import { logStudentActivity } from '../../common/utils/activity-log.util';
+import { v4 as uuidv4 } from 'uuid';
 
 @Injectable()
 export class ExamsService {
@@ -135,6 +140,7 @@ export class ExamsService {
     examId: string,
     answer: any,
   ) {
+    await assertAtaDeadlineNotExpired(this.examRepository.manager, organizationId, studentId);
     const attempt = await this.attemptRepository.findOne({
       where: { examId, studentId, organizationId, status: 'IN_PROGRESS' },
     });
@@ -238,9 +244,25 @@ export class ExamsService {
     studentId: string,
     examId: string,
   ) {
+    await assertAtaDeadlineNotExpired(this.examRepository.manager, organizationId, studentId);
     const exam = await this.getExamById(organizationId, examId);
     if (exam.status !== 'PUBLISHED')
       throw new BadRequestException('Exam is not published');
+
+    // D1: Thesis-based programs (e.g. D.Min) do not allow course exams
+    try {
+      const crsProgRows = await this.examRepository.manager.query(
+        `SELECT p.programType FROM courses c
+         INNER JOIN programs p ON p.id = c.programId
+         WHERE c.id = ? AND c.organizationId = ? LIMIT 1`,
+        [exam.courseId, organizationId],
+      );
+      if (crsProgRows?.[0]?.programType === 'THESIS_BASED') {
+        throw new ForbiddenException('Thesis-based programs do not use course exams.');
+      }
+    } catch (e) {
+      if (e instanceof ForbiddenException) throw e;
+    }
 
     const existingInProgress = await this.attemptRepository.findOne({
       where: { examId, studentId, organizationId, status: 'IN_PROGRESS' },
@@ -249,7 +271,42 @@ export class ExamsService {
       return existingInProgress; // Resume active attempt
     }
 
-    const completedAttempts = await this.attemptRepository
+    // F2: Resolve student's currentCycleRound & currentSemesterNumber
+    let currentCycleRound = 1;
+    let currentSemesterNumber = 1;
+    let courseProgramId: string | null = null;
+    try {
+      const crsRows = await this.examRepository.manager.query(
+        `SELECT programId, semesterId FROM courses WHERE id = ? AND organizationId = ? LIMIT 1`,
+        [exam.courseId, organizationId],
+      );
+      courseProgramId = crsRows?.[0]?.programId || null;
+      if (courseProgramId) {
+        const cpRows = await this.examRepository.manager.query(
+          `SELECT currentCycleRound, currentSemesterNumber FROM student_cyclic_progress
+           WHERE organizationId = ? AND studentId = ? AND programId = ? LIMIT 1`,
+          [organizationId, studentId, courseProgramId],
+        );
+        if (cpRows?.length) {
+          currentCycleRound = Number(cpRows[0].currentCycleRound) || 1;
+          currentSemesterNumber = Number(cpRows[0].currentSemesterNumber) || 1;
+        }
+      }
+    } catch {}
+
+    // Count completed attempts in the current cycleRound
+    const completedInRound = await this.attemptRepository
+      .createQueryBuilder('attempt')
+      .where('attempt.examId = :examId', { examId })
+      .andWhere('attempt.studentId = :studentId', { studentId })
+      .andWhere('attempt.organizationId = :organizationId', { organizationId })
+      .andWhere('attempt.status != :status', { status: 'IN_PROGRESS' })
+      .andWhere('(attempt.cycleRound = :cycleRound OR attempt.cycleRound IS NULL)', {
+        cycleRound: currentCycleRound,
+      })
+      .getCount();
+
+    const totalCompletedAllRounds = await this.attemptRepository
       .createQueryBuilder('attempt')
       .where('attempt.examId = :examId', { examId })
       .andWhere('attempt.studentId = :studentId', { studentId })
@@ -257,15 +314,63 @@ export class ExamsService {
       .andWhere('attempt.status != :status', { status: 'IN_PROGRESS' })
       .getCount();
 
-    const maxAttempts = exam.maxAttempts !== undefined && exam.maxAttempts !== null ? exam.maxAttempts : 1;
-    if (completedAttempts >= maxAttempts) {
-      throw new BadRequestException(
-        'Single exam attempt limit reached for this semester cycle. If not passed, this subject will be queued for retake in the next cycle window.',
+    // Check any Admin-granted extra attempts in this cycleRound
+    let grantedCount = 0;
+    try {
+      const grantRows = await this.examRepository.manager.query(
+        `SELECT COUNT(*) AS cnt FROM attempt_grants
+         WHERE organizationId = ? AND studentId = ? AND examId = ? AND cycleRound = ?`,
+        [organizationId, studentId, examId, currentCycleRound],
       );
+      grantedCount = Number(grantRows?.[0]?.cnt) || 0;
+    } catch {}
+
+    if (exam.isFinalExam) {
+      // F2: When in cycle > 1 without an Admin grant, verify the failed course's semester has returned
+      if (currentCycleRound > 1 && grantedCount === 0) {
+        try {
+          const semRows = await this.examRepository.manager.query(
+            `SELECT COALESCE(s1.semesterNumber, s2.semesterNumber) AS semNum
+             FROM courses c
+             LEFT JOIN semesters s1 ON s1.id = c.semesterId
+             LEFT JOIN program_course_mappings pcm ON pcm.courseId = c.id AND pcm.organizationId = c.organizationId
+             LEFT JOIN semesters s2 ON s2.id = pcm.semesterId
+             WHERE c.id = ? AND c.organizationId = ? LIMIT 1`,
+            [exam.courseId, organizationId],
+          );
+          const courseSemNum = Number(semRows?.[0]?.semNum) || 0;
+          if (courseSemNum > 0 && courseSemNum !== currentSemesterNumber) {
+            throw new BadRequestException(
+              `You can only retake this subject when Semester ${courseSemNum} returns in the current cycle (you are currently in Semester ${currentSemesterNumber}), unless an Admin grants an early retake.`,
+            );
+          }
+        } catch (err) {
+          if (err instanceof BadRequestException) throw err;
+        }
+      }
+
+      // F2: Attempt 1 in cycle 1; Attempts 2 & 3 back-to-back when semester returns in cycle > 1; >3 requires Admin grant
+      const allowedInRound = (currentCycleRound === 1 ? 1 : 2) + grantedCount;
+      if (completedInRound >= allowedInRound) {
+        if (currentCycleRound === 1) {
+          throw new BadRequestException(
+            'Attempt 1 used for this semester cycle. If you did not pass, you can retake when this semester returns in the next cycle.',
+          );
+        }
+        throw new BadRequestException(
+          'Maximum retake attempts reached for this cycle. Please contact Admin to grant an additional attempt.',
+        );
+      }
+    } else {
+      const maxAttempts = (exam.maxAttempts !== undefined && exam.maxAttempts !== null ? exam.maxAttempts : 1) + grantedCount;
+      if (completedInRound >= maxAttempts) {
+        throw new BadRequestException(
+          'Maximum exam attempts reached for this cycle.',
+        );
+      }
     }
 
-
-    const attemptNumber = completedAttempts + 1;
+    const attemptNumber = totalCompletedAllRounds + 1;
     const attempt = this.attemptRepository.create({
       organizationId,
       examId,
@@ -273,6 +378,7 @@ export class ExamsService {
       totalMarks: exam.totalMarks,
       answers: [],
       attemptNumber,
+      cycleRound: currentCycleRound,
     });
 
     await this.attemptRepository.save(attempt);
@@ -288,12 +394,65 @@ export class ExamsService {
     return attempt;
   }
 
+  async grantExtraAttempt(
+    organizationId: string,
+    adminId: string,
+    examId: string,
+    studentId: string,
+    reason?: string,
+  ) {
+    const exam = await this.getExamById(organizationId, examId);
+    let currentCycleRound = 1;
+    try {
+      const crsRows = await this.examRepository.manager.query(
+        `SELECT programId FROM courses WHERE id = ? AND organizationId = ? LIMIT 1`,
+        [exam.courseId, organizationId],
+      );
+      const programId = crsRows?.[0]?.programId;
+      if (programId) {
+        const cpRows = await this.examRepository.manager.query(
+          `SELECT currentCycleRound FROM student_cyclic_progress
+           WHERE organizationId = ? AND studentId = ? AND programId = ? LIMIT 1`,
+          [organizationId, studentId, programId],
+        );
+        if (cpRows?.length) currentCycleRound = Number(cpRows[0].currentCycleRound) || 1;
+      }
+    } catch {}
+
+    const id = uuidv4();
+    await this.examRepository.manager.query(
+      `INSERT INTO attempt_grants (id, organizationId, studentId, examId, grantedBy, reason, cycleRound)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      [id, organizationId, studentId, examId, adminId, reason || 'Admin granted retake attempt', currentCycleRound],
+    );
+
+    await logStudentActivity(
+      this.examRepository.manager,
+      organizationId,
+      studentId,
+      'EXTRA_ATTEMPT_GRANTED',
+      `Extra retake attempt granted for ${exam.title || 'Exam'}`,
+      { examId, cycleRound: currentCycleRound, reason },
+      adminId,
+    );
+
+    return {
+      success: true,
+      id,
+      examId,
+      studentId,
+      cycleRound: currentCycleRound,
+      message: 'Extra exam attempt granted successfully.',
+    };
+  }
+
   async submitAttempt(
     organizationId: string,
     studentId: string,
     examId: string,
     answers: any[],
   ) {
+    await assertAtaDeadlineNotExpired(this.examRepository.manager, organizationId, studentId);
     const attempt = await this.attemptRepository.findOne({
       where: { examId, studentId, organizationId, status: 'IN_PROGRESS' },
     });
@@ -396,11 +555,12 @@ export class ExamsService {
 
 
     const totalMarks = exam.totalMarks || 100;
-    const percentage = (marksObtained / totalMarks) * 100;
-    const isPassed = percentage >= (exam.passingPercentage || 0);
+    const hasUngradedWritten = evaluatedAnswers.some((a: any) => !a.isGraded);
+    const percentage = hasUngradedWritten ? 0 : (marksObtained / totalMarks) * 100;
+    const isPassed = hasUngradedWritten ? false : percentage >= (exam.passingPercentage || 0);
 
     attempt.answers = evaluatedAnswers;
-    attempt.status = 'SUBMITTED';
+    attempt.status = hasUngradedWritten ? 'AWAITING_GRADING' : 'SUBMITTED';
     attempt.submittedAt = new Date();
     attempt.marksObtained = marksObtained;
     attempt.percentage = percentage;
@@ -408,64 +568,34 @@ export class ExamsService {
 
     await this.attemptRepository.save(attempt);
 
-    let result = await this.resultRepository.findOne({
-      where: { examId, studentId, organizationId },
-    });
-    if (result) {
-      result.attemptId = attempt.id;
-      result.marksObtained = marksObtained;
-      result.totalMarks = totalMarks;
-      result.percentage = percentage;
-      result.isPassed = isPassed;
-    } else {
-      result = this.resultRepository.create({
-        organizationId,
-        studentId,
-        courseId: exam.courseId,
-        examId,
-        attemptId: attempt.id,
-        marksObtained,
-        totalMarks: totalMarks,
-        percentage,
-        isPassed,
+    // F5: Only save AssessmentResult once all written answers are graded
+    if (!hasUngradedWritten) {
+      let result = await this.resultRepository.findOne({
+        where: { examId, studentId, organizationId },
       });
-    }
-
-    await this.resultRepository.save(result);
-
-    // If passed, mark the course enrollment as COMPLETED
-    if (isPassed) {
-      await this.enrollmentRepository.update(
-        { studentId, courseId: exam.courseId, organizationId, status: In(['ACTIVE', 'COMPLETED']) },
-        { status: 'COMPLETED' }
-      );
-
-      // Program Auto-completion logic
-      try {
-        const cEnrollment = await this.enrollmentRepository.findOne({
-          where: { studentId, courseId: exam.courseId, organizationId }
+      if (result) {
+        result.attemptId = attempt.id;
+        result.marksObtained = marksObtained;
+        result.totalMarks = totalMarks;
+        result.percentage = percentage;
+        result.isPassed = isPassed;
+      } else {
+        result = this.resultRepository.create({
+          organizationId,
+          studentId,
+          courseId: exam.courseId,
+          examId,
+          attemptId: attempt.id,
+          marksObtained,
+          totalMarks: totalMarks,
+          percentage,
+          isPassed,
         });
-        if (cEnrollment && cEnrollment.programId) {
-          const programRows = await this.enrollmentRepository.manager.query(
-            `SELECT totalSubjects FROM programs WHERE id = ?`, [cEnrollment.programId]
-          );
-          if (programRows && programRows.length > 0) {
-             const totalSubjects = programRows[0].totalSubjects;
-             const completedCount = await this.enrollmentRepository.count({
-               where: { studentId, programId: cEnrollment.programId, organizationId, status: 'COMPLETED', courseId: Not(IsNull()) }
-             });
-             if (completedCount >= totalSubjects) {
-               await this.enrollmentRepository.update(
-                 { studentId, programId: cEnrollment.programId, organizationId, courseId: IsNull(), status: In(['ACTIVE', 'COMPLETED']) },
-                 { status: 'COMPLETED' }
-               );
-             }
-          }
-        }
-      } catch (e) {
-        console.error('Error auto-completing program:', e);
       }
+
+      await this.resultRepository.save(result);
     }
+    // F1: Passing an exam/quiz alone no longer completes the course enrollment; course completion happens when subject result passes.
 
     // Notify the course faculty
     try {
@@ -481,6 +611,16 @@ export class ExamsService {
         );
       }
     } catch (e) {}
+
+    await logStudentActivity(
+      this.examRepository.manager,
+      organizationId,
+      studentId,
+      'EXAM_SUBMITTED',
+      `Submitted exam ${exam.title || 'Exam'}`,
+      { examId, attemptId: attempt.id, status: attempt.status },
+      studentId,
+    );
 
     return { message: 'Exam submitted successfully', attemptId: attempt.id };
   }
@@ -564,11 +704,32 @@ export class ExamsService {
     return { attempt, questions };
   }
 
+  private async assertFacultyForExam(
+    organizationId: string,
+    examId: string,
+    reqUser?: { userType?: string; userId?: string; id?: string; _id?: string },
+  ) {
+    if (reqUser?.userType !== 'FACULTY') return;
+    const exam = await this.examRepository.findOne({
+      where: { id: examId, organizationId },
+      select: { id: true, courseId: true },
+    });
+    if (!exam) throw new NotFoundException('Exam not found');
+    await assertFacultyCanGradeCourse(
+      this.examRepository.manager,
+      organizationId,
+      reqUser,
+      String(exam.courseId),
+    );
+  }
+
   async getAttemptReviewForFaculty(
     organizationId: string,
     examId: string,
     attemptId: string,
+    reqUser?: { userType?: string; userId?: string; id?: string; _id?: string },
   ) {
+    await this.assertFacultyForExam(organizationId, examId, reqUser);
     const attemptRaw = await this.attemptRepository
       .createQueryBuilder('attempt')
       .leftJoin(User, 'student', 'student.id = attempt.studentId')
@@ -615,7 +776,9 @@ export class ExamsService {
     organizationId: string,
     examId: string,
     attemptId: string,
+    reqUser?: { userType?: string; userId?: string; id?: string; _id?: string },
   ) {
+    await this.assertFacultyForExam(organizationId, examId, reqUser);
     const attempt = await this.attemptRepository.findOne({
       where: { id: attemptId, examId, organizationId },
     });
@@ -666,7 +829,9 @@ export class ExamsService {
     attemptId: string,
     questionId: string,
     marks: number,
+    reqUser?: { userType?: string; userId?: string; id?: string; _id?: string },
   ) {
+    await this.assertFacultyForExam(organizationId, examId, reqUser);
     const attempt = await this.attemptRepository.findOne({
       where: { id: attemptId, examId, organizationId },
     });
@@ -699,73 +864,54 @@ export class ExamsService {
     }
 
     const exam = await this.getExamById(organizationId, examId);
-    const percentage = (marksObtained / (exam.totalMarks || 100)) * 100;
-    const isPassed = percentage >= (exam.passingPercentage || 0);
+    const hasUngradedWritten = answers.some((a: any) => !a.isGraded);
+    const percentage = hasUngradedWritten ? 0 : (marksObtained / (exam.totalMarks || 100)) * 100;
+    const isPassed = hasUngradedWritten ? false : percentage >= (exam.passingPercentage || 0);
 
     attempt.marksObtained = marksObtained;
     attempt.percentage = percentage;
     attempt.isPassed = isPassed;
+    attempt.status = hasUngradedWritten ? 'AWAITING_GRADING' : 'SUBMITTED';
 
     await this.attemptRepository.save(attempt);
 
-    // update or create result for this attempt
-    const existingResult = await this.resultRepository.findOne({
-      where: { examId, studentId: attempt.studentId, organizationId },
-    });
-    if (existingResult) {
-      existingResult.attemptId = attempt.id;
-      existingResult.marksObtained = marksObtained;
-      existingResult.percentage = percentage;
-      existingResult.isPassed = isPassed;
-      await this.resultRepository.save(existingResult);
-    } else {
-      const result = this.resultRepository.create({
-        organizationId,
-        studentId: attempt.studentId,
-        courseId: exam.courseId,
-        examId,
-        attemptId: attempt.id,
-        marksObtained,
-        totalMarks: exam.totalMarks,
-        percentage,
-        isPassed,
+    // F5: Only save/finalize AssessmentResult once all written answers are graded
+    if (!hasUngradedWritten) {
+      const existingResult = await this.resultRepository.findOne({
+        where: { examId, studentId: attempt.studentId, organizationId },
       });
-      await this.resultRepository.save(result);
-    }
-
-    // If passed, mark the course enrollment as COMPLETED
-    if (isPassed) {
-      await this.enrollmentRepository.update(
-        { studentId: attempt.studentId, courseId: exam.courseId, organizationId, status: In(['ACTIVE', 'COMPLETED']) },
-        { status: 'COMPLETED' }
-      );
-
-      // Program Auto-completion logic
-      try {
-        const cEnrollment = await this.enrollmentRepository.findOne({
-          where: { studentId: attempt.studentId, courseId: exam.courseId, organizationId }
+      if (existingResult) {
+        existingResult.attemptId = attempt.id;
+        existingResult.marksObtained = marksObtained;
+        existingResult.percentage = percentage;
+        existingResult.isPassed = isPassed;
+        await this.resultRepository.save(existingResult);
+      } else {
+        const result = this.resultRepository.create({
+          organizationId,
+          studentId: attempt.studentId,
+          courseId: exam.courseId,
+          examId,
+          attemptId: attempt.id,
+          marksObtained,
+          totalMarks: exam.totalMarks,
+          percentage,
+          isPassed,
         });
-        if (cEnrollment && cEnrollment.programId) {
-          const programRows = await this.enrollmentRepository.manager.query(
-            `SELECT totalSubjects FROM programs WHERE id = ?`, [cEnrollment.programId]
-          );
-          if (programRows && programRows.length > 0) {
-             const totalSubjects = programRows[0].totalSubjects;
-             const completedCount = await this.enrollmentRepository.count({
-               where: { studentId: attempt.studentId, programId: cEnrollment.programId, organizationId, status: 'COMPLETED', courseId: Not(IsNull()) }
-             });
-             if (completedCount >= totalSubjects) {
-               await this.enrollmentRepository.update(
-                 { studentId: attempt.studentId, programId: cEnrollment.programId, organizationId, courseId: IsNull(), status: In(['ACTIVE', 'COMPLETED']) },
-                 { status: 'COMPLETED' }
-               );
-             }
-          }
-        }
-      } catch (e) {
-        console.error('Error auto-completing program:', e);
+        await this.resultRepository.save(result);
       }
+
+      await logStudentActivity(
+        this.examRepository.manager,
+        organizationId,
+        attempt.studentId,
+        'EXAM_MARKED',
+        `Exam ${exam.title || 'Exam'} marked (${marksObtained}/${exam.totalMarks || 0})`,
+        { examId, attemptId: attempt.id, marksObtained, percentage, isPassed },
+        null,
+      );
     }
+    // F1: Course completion is handled by subject result (A7) when final marks are saved or at semester close.
 
     // Notify student that their short-answer has been graded
     try {

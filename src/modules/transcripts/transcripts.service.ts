@@ -9,6 +9,7 @@ import { Semester } from '../semesters/entities/semester.entity';
 import { Enrollment } from '../enrollment/entities/enrollment.entity';
 import { Program } from '../programs/entities/program.entity';
 import { AcademicBatch } from './entities/academic-batch.entity';
+import { computeSubjectResult } from '../../common/utils/subject-result.util';
 
 const GRADE_POINTS: Record<string, number> = {
   'A+': 4.0,
@@ -375,16 +376,28 @@ export class TranscriptsService {
     let totalScore = 0;
     let totalCredits = 0;
 
-    const populatedGrades = grades.map(grade => {
+    const populatedGrades = await Promise.all(grades.map(async (grade) => {
       const course = courses.find(c => c.id === grade.courseId);
       const credits = course?.credits || 0;
-      totalScore += Number(grade.totalScore || 0);
+      const sr = await computeSubjectResult(
+        this.offlineGradeRepository.manager,
+        organizationId,
+        studentId,
+        grade.courseId,
+        grade.semesterId || null,
+      );
+      const effectiveTotal = sr ? sr.totalScore : Number(grade.totalScore || 0);
+      totalScore += effectiveTotal;
       totalCredits += credits;
       return {
         ...grade,
+        totalScore: effectiveTotal,
+        grade: sr?.grade || grade.grade,
+        passed: sr?.passed ?? false,
+        passingMarks: sr?.passingMarks ?? 0,
         course: { title: course?.title || 'Unknown Course', credits }
       };
-    });
+    }));
 
     const averageScore = grades.length > 0 ? (totalScore / grades.length).toFixed(2) : 0;
 

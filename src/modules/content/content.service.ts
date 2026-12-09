@@ -2,6 +2,7 @@ import {
   Injectable,
   NotFoundException,
   BadRequestException,
+  ForbiddenException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
@@ -16,6 +17,8 @@ import { VideoQuizAnswer } from './entities/video-quiz-answer.entity';
 import { LessonAiData } from './entities/lesson-ai-data.entity';
 import { LessonAiAttempt } from './entities/lesson-ai-attempt.entity';
 import { Course } from '../courses/entities/course.entity';
+import { assertFacultyCanGradeCourse } from '../../common/utils/faculty-auth.util';
+import { assertAtaDeadlineNotExpired } from '../../common/utils/ata-deadline.util';
 
 @Injectable()
 export class ContentService {
@@ -272,6 +275,7 @@ export class ContentService {
     checkpointId: string,
     answer: any,
   ) {
+    await assertAtaDeadlineNotExpired(this.checkpointRepository.manager, organizationId, studentId);
     const checkpoint = await this.checkpointRepository.findOne({
       where: {
         id: checkpointId,
@@ -469,10 +473,30 @@ export class ContentService {
     quizId: string,
     answer: any,
   ) {
+    // F3: Verify active enrollment (paid) and S1 deadline check
+    const enrollRows = await this.videoQuizRepository.manager.query(
+      `SELECT id, paymentStatus FROM enrollments
+       WHERE organizationId = ? AND studentId = ? AND courseId = ? AND status IN ('ACTIVE', 'COMPLETED')
+       LIMIT 1`,
+      [organizationId, studentId, courseId],
+    );
+    if (!enrollRows.length || enrollRows[0].paymentStatus === 'PENDING') {
+      throw new ForbiddenException('Active enrollment is required to answer video questions');
+    }
+
+    await assertAtaDeadlineNotExpired(this.videoQuizRepository.manager, organizationId, studentId);
     const quiz = await this.videoQuizRepository.findOne({
       where: { id: quizId, organizationId, courseId, lessonId },
     });
     if (!quiz) throw new NotFoundException('Quiz not found');
+
+    // F3: Refuse a second answer to the same video question
+    const existingAnswer = await this.videoQuizAnswerRepository.findOne({
+      where: { organizationId, studentId, quizId },
+    });
+    if (existingAnswer) {
+      throw new BadRequestException('You have already answered this video question');
+    }
 
     let isCorrect = false;
     let isGraded = false;
@@ -489,29 +513,18 @@ export class ContentService {
       }
     }
 
-    let answerDoc = await this.videoQuizAnswerRepository.findOne({
-      where: { organizationId, studentId, quizId },
+    const answerDoc = this.videoQuizAnswerRepository.create({
+      organizationId,
+      courseId,
+      lessonId,
+      quizId,
+      studentId,
+      selectedOption: answer.selectedOption,
+      textAnswer: answer.textAnswer,
+      isCorrect,
+      isGraded,
+      marks,
     });
-    if (!answerDoc) {
-      answerDoc = this.videoQuizAnswerRepository.create({
-        organizationId,
-        courseId,
-        lessonId,
-        quizId,
-        studentId,
-        selectedOption: answer.selectedOption,
-        textAnswer: answer.textAnswer,
-        isCorrect,
-        isGraded,
-        marks,
-      });
-    } else {
-      answerDoc.selectedOption = answer.selectedOption;
-      answerDoc.textAnswer = answer.textAnswer;
-      answerDoc.isCorrect = isCorrect;
-      answerDoc.isGraded = isGraded;
-      answerDoc.marks = marks;
-    }
 
     return this.videoQuizAnswerRepository.save(answerDoc);
   }
@@ -520,7 +533,11 @@ export class ContentService {
     organizationId: string,
     courseId: string,
     lessonId: string,
+    reqUser?: { userType?: string; userId?: string; id?: string; _id?: string },
   ) {
+    if (reqUser?.userType === 'FACULTY') {
+      await assertFacultyCanGradeCourse(this.videoQuizAnswerRepository.manager, organizationId, reqUser, courseId);
+    }
     const answers = await this.videoQuizAnswerRepository
       .createQueryBuilder('ans')
       .leftJoin('users', 'u', 'u.id = ans.studentId')
@@ -617,7 +634,22 @@ export class ContentService {
     graderId: string,
     answerId: string,
     marks: number,
+    reqUser?: { userType?: string; userId?: string; id?: string; _id?: string },
   ) {
+    const existing = await this.videoQuizAnswerRepository.findOne({
+      where: { id: answerId, organizationId },
+    });
+    if (!existing) throw new NotFoundException('Answer not found');
+
+    if (reqUser?.userType === 'FACULTY') {
+      await assertFacultyCanGradeCourse(
+        this.videoQuizAnswerRepository.manager,
+        organizationId,
+        reqUser,
+        existing.courseId,
+      );
+    }
+
     await this.videoQuizAnswerRepository.update(
       { id: answerId, organizationId },
       { isGraded: true, marks, gradedBy: graderId, gradedAt: new Date() },
@@ -799,6 +831,7 @@ export class ContentService {
     studentId: string,
     submitData: { answers: Array<{ questionId: string; selectedIndex: number; questionText?: string }> }
   ) {
+    await assertAtaDeadlineNotExpired(this.lessonAiDataRepository.manager, organizationId, studentId);
     const aiRecord = await this.lessonAiDataRepository.findOne({
       where: { lessonId, organizationId },
     });

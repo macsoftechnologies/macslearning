@@ -51,6 +51,7 @@ export class DiscussionController {
       req.user.userId || req.user.id,
       recipientId,
       initialMessage,
+      req.user.userType,
     );
   }
 
@@ -137,6 +138,7 @@ export class DiscussionController {
       threadId,
       req.user.userId || req.user.id,
       content,
+      req.user.userType,
     );
   }
 
@@ -152,6 +154,7 @@ export class DiscussionController {
       courseId,
       req.user.userId || req.user.id,
       threadData,
+      req.user.userType,
     );
   }
 
@@ -165,6 +168,8 @@ export class DiscussionController {
       req.user.organizationId,
       courseId,
       lessonId,
+      req.user.userId || req.user.id,
+      req.user.userType,
     );
   }
 
@@ -178,6 +183,8 @@ export class DiscussionController {
       req.user.organizationId,
       courseId,
       threadId,
+      req.user.userId || req.user.id,
+      req.user.userType,
     );
   }
 
@@ -192,6 +199,43 @@ export class DiscussionController {
       threadId,
       req.user.userId || req.user.id,
       content,
+      req.user.userType,
+    );
+  }
+
+  @Patch('threads/:threadId/resolve')
+  async markResolved(
+    @Request() req: any,
+    @Param('threadId') threadId: string,
+  ) {
+    return this.discussionService.markResolved(
+      req.user.organizationId,
+      threadId,
+      req.user.userId || req.user.id,
+      req.user.userType,
+    );
+  }
+
+  @Patch('threads/:threadId/moderate')
+  async moderateThread(
+    @Request() req: any,
+    @Param('threadId') threadId: string,
+    @Body() body: { isPinned?: boolean; isLocked?: boolean; isHidden?: boolean; isAnnouncement?: boolean },
+  ) {
+    return this.discussionService.moderateThread(
+      req.user.organizationId,
+      threadId,
+      body,
+      req.user.userType,
+    );
+  }
+
+  @Get('unanswered')
+  async getUnansweredQuestions(@Request() req: any) {
+    return this.discussionService.getUnansweredQuestions(
+      req.user.organizationId,
+      req.user.userId || req.user.id,
+      req.user.userType,
     );
   }
 
@@ -203,6 +247,8 @@ export class DiscussionController {
     return this.discussionService.getReplies(
       req.user.organizationId,
       threadId,
+      req.user.userId || req.user.id,
+      req.user.userType,
     );
   }
 
@@ -214,6 +260,8 @@ export class DiscussionController {
     return this.discussionService.deleteThread(
       req.user.organizationId,
       threadId,
+      req.user.userId || req.user.id,
+      req.user.userType,
     );
   }
 
@@ -225,6 +273,8 @@ export class DiscussionController {
     return this.discussionService.deleteReply(
       req.user.organizationId,
       replyId,
+      req.user.userId || req.user.id,
+      req.user.userType,
     );
   }
 
@@ -236,6 +286,8 @@ export class DiscussionController {
     return this.discussionService.markAccepted(
       req.user.organizationId,
       replyId,
+      req.user.userId || req.user.id,
+      req.user.userType,
     );
   }
 }

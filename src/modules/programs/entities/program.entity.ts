@@ -29,6 +29,16 @@ export class Program {
   @Column({ type: 'int', nullable: true })
   maxDurationYears: number;
 
+  @Column({
+    type: 'enum',
+    enum: ['EXAM_BASED', 'THESIS_BASED'],
+    default: 'EXAM_BASED',
+  })
+  programType: string;
+
+  @Column({ type: 'int', nullable: true })
+  requiredModules: number;
+
   @Column({ type: 'varchar', nullable: true })
   degreeTitle: string;
 

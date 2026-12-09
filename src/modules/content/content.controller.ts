@@ -356,6 +356,7 @@ export class ContentController {
       req.user.organizationId,
       courseId,
       lessonId,
+      req.user,
     );
   }
 
@@ -383,9 +384,10 @@ export class ContentController {
   ) {
     return this.contentService.gradeVideoQuizAnswer(
       req.user.organizationId,
-      req.user._id,
+      req.user._id || req.user.userId,
       answerId,
       marks,
+      req.user,
     );
   }
   @Get('lessons/:lessonId/ai-data')

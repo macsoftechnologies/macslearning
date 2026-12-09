@@ -48,8 +48,14 @@ export class Payment {
   @Column({ type: 'varchar', nullable: true, default: 'INR' })
   currency: string;
 
-  @Column({ type: 'varchar', unique: true })
+  @Column({ type: 'varchar', unique: true, nullable: true })
   dummyPaymentId: string;
+
+  @Column({ type: 'varchar', nullable: true })
+  stripeSessionId: string;
+
+  @Column({ type: 'varchar', nullable: true })
+  stripePaymentIntentId: string;
 
   @Column({ type: 'boolean', nullable: true, default: true })
   isPaid: boolean;

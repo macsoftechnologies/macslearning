@@ -170,6 +170,17 @@ export class AuthService {
       )
       .catch((e) => console.error('Error sending login notification:', e));
 
+    let programType: string | null = null;
+    if (user.programId) {
+      try {
+        const progRows = await this.userRepository.manager.query(
+          `SELECT programType FROM programs WHERE id = ? LIMIT 1`,
+          [user.programId],
+        );
+        programType = progRows?.[0]?.programType || null;
+      } catch {}
+    }
+
     return {
       message: 'Login successful',
       accessToken,
@@ -189,6 +200,7 @@ export class AuthService {
         organizationId: user.organizationId,
         regionId: user.regionId,
         programId: user.programId,
+        programType,
         batchId: user.batchId,
         ataStatus: user.ataStatus,
         customProfile: user.customProfile,

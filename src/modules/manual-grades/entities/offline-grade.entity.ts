@@ -44,6 +44,9 @@ export class OfflineGrade {
   @Column({ type: 'varchar', nullable: true })
   gradedBy: string;
 
+  @Column({ type: 'int', nullable: true, default: 1 })
+  cycleRound: number;
+
   @CreateDateColumn()
   createdAt: Date;
 

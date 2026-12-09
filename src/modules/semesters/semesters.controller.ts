@@ -29,7 +29,11 @@ export class SemestersController {
   @Post(':id/rollover')
   @Roles('SUPER_ADMIN', 'ORG_USER')
   async executeRollover(@Request() req: any, @Param('id') id: string) {
-    return this.rolloverService.executeSemesterRollover(req.user.organizationId, id);
+    return this.rolloverService.executeSemesterRollover(
+      req.user.organizationId,
+      id,
+      req.user.userId,
+    );
   }
 
   @Get('student/:studentId/cyclic-status')

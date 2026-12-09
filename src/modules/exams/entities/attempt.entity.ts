@@ -20,6 +20,9 @@ export class Attempt {
   @Column({ type: 'int', nullable: true, default: 1 })
   attemptNumber: number;
 
+  @Column({ type: 'int', nullable: true, default: 1 })
+  cycleRound: number;
+
   @Column({ type: 'varchar' })
   organizationId: string;
 
@@ -27,7 +30,7 @@ export class Attempt {
     type: 'enum',
     nullable: true,
     default: 'IN_PROGRESS',
-    enum: ['IN_PROGRESS', 'SUBMITTED', 'AUTO_SUBMITTED'],
+    enum: ['IN_PROGRESS', 'SUBMITTED', 'AUTO_SUBMITTED', 'AWAITING_GRADING'],
   })
   status: string;
 

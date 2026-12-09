@@ -1,6 +1,9 @@
 import {
   Controller,
   Get,
+  Put,
+  Body,
+  Headers,
   Param,
   UseGuards,
   Request,
@@ -47,6 +50,18 @@ export class PaymentController {
     );
   }
 
+  @Get('config')
+  @Roles('ORG_USER', 'FINANCE', 'SUPER_ADMIN')
+  async getPaymentConfig(@Request() req: any) {
+    return this.paymentService.getPaymentConfig(req.user.organizationId);
+  }
+
+  @Put('config')
+  @Roles('ORG_USER', 'SUPER_ADMIN')
+  async updatePaymentConfig(@Request() req: any, @Body() body: any) {
+    return this.paymentService.updatePaymentConfig(req.user.organizationId, body);
+  }
+
   @Post(':id/generate-invoice')
   @Roles('STUDENT', 'ORG_USER', 'FINANCE', 'SUPER_ADMIN')
   async generateInvoice(@Request() req: any, @Param('id') paymentId: string) {
@@ -56,5 +71,23 @@ export class PaymentController {
       paymentId,
       req.user.userType,
     );
+  }
+}
+
+@Controller('payments/webhook')
+export class StripeWebhookController {
+  constructor(private readonly paymentService: PaymentService) {}
+
+  @Post('stripe')
+  async handleStripeWebhook(
+    @Request() req: any,
+    @Headers('stripe-signature') signature: string,
+  ) {
+    if (!req.rawBody) {
+      throw new (await import('@nestjs/common')).BadRequestException(
+        'Raw request body is required for Stripe webhook signature verification',
+      );
+    }
+    return this.paymentService.handleStripeWebhook(req.rawBody, signature);
   }
 }

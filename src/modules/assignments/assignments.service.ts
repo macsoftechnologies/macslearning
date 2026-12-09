@@ -11,6 +11,7 @@ import { NotificationsService } from '../notifications/notifications.service';
 import { AuditService } from '../audit/audit.service';
 import { CoursesService } from '../courses/courses.service';
 import { User } from '../users/entities/user.entity';
+import { assertAtaDeadlineNotExpired } from '../../common/utils/ata-deadline.util';
 
 @Injectable()
 export class AssignmentsService {
@@ -67,6 +68,7 @@ export class AssignmentsService {
     studentId: string,
     fileUrl: string,
   ) {
+    await assertAtaDeadlineNotExpired(this.assignmentRepository.manager, organizationId, studentId);
     if (!fileUrl) {
       throw new BadRequestException('Submission file is required');
     }

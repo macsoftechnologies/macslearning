@@ -70,6 +70,8 @@ import { OfflineGrade } from '../manual-grades/entities/offline-grade.entity';
 import { StudentProfile } from './entities/student-profile.entity';
 import { RegionConfig } from '../regions/entities/region-config.entity';
 import { EnrollmentService } from '../enrollment/enrollment.service';
+import { computeSubjectResult } from '../../common/utils/subject-result.util';
+import { logStudentActivity } from '../../common/utils/activity-log.util';
 
 @Injectable()
 export class StudentsService {
@@ -94,7 +96,7 @@ export class StudentsService {
   ) {}
 
   async getAllStudents(organizationId: string, queryDto: any) {
-    const { page = 1, limit = 10, search, track, regionId } = queryDto;
+    const { page = 1, limit = 10, search, track, regionId, programId, batchId } = queryDto;
     const skip = (page - 1) * limit;
 
     const queryBuilder = this.userRepository
@@ -116,16 +118,23 @@ export class StudentsService {
       queryBuilder.andWhere('user.regionId = :regionId', { regionId });
     }
 
+    if (programId) {
+      queryBuilder.andWhere('user.programId = :programId', { programId });
+    }
+
+    if (batchId) {
+      queryBuilder.andWhere('user.batchId = :batchId', { batchId });
+    }
+
     if (track === 'ATA') {
-      queryBuilder.andWhere('(region.isAta = :isAta OR user.ataStatus = :ataStatus)', {
-        isAta: true,
+      // A3: users.ataStatus is the single source of truth
+      queryBuilder.andWhere('user.ataStatus = :ataStatus', {
         ataStatus: 'ATA',
       });
     } else if (track === 'NON_ATA') {
-      queryBuilder.andWhere(
-        '(region.isAta = :isAta OR region.id IS NULL OR user.ataStatus = :nonAtaStatus)',
-        { isAta: false, nonAtaStatus: 'NON_ATA' },
-      );
+      queryBuilder.andWhere('(user.ataStatus IS NULL OR user.ataStatus != :ataStatus)', {
+        ataStatus: 'ATA',
+      });
     }
 
     const [users, totalItems] = await queryBuilder
@@ -135,7 +144,8 @@ export class StudentsService {
       .getManyAndCount();
 
     const data = users.map((userEntity) => {
-      const isAtaFlag = !!((userEntity as any).region?.isAta || userEntity.ataStatus === 'ATA');
+      const resolvedAta = userEntity.ataStatus || ((userEntity as any).region?.isAta ? 'ATA' : 'NON_ATA');
+      const isAtaFlag = resolvedAta === 'ATA';
       return {
         _id: userEntity.id,
         id: userEntity.id,
@@ -144,7 +154,7 @@ export class StudentsService {
         mobile: userEntity.mobile,
         registrationId: userEntity.registrationId || (userEntity.customProfile as any)?.registrationId || null,
         status: userEntity.status,
-        ataStatus: userEntity.ataStatus || (isAtaFlag ? 'ATA' : 'NON_ATA'),
+        ataStatus: resolvedAta,
         isAtaStudent: isAtaFlag,
         interviewStatus: userEntity.interviewStatus || 'PENDING',
         interviewDetails: userEntity.interviewDetails || {},
@@ -202,8 +212,8 @@ export class StudentsService {
               e.courseId &&
               e.status === 'COMPLETED',
           ).length;
-          const totalSubjects = programsMap[programEnrollment.programId] || 30;
-          (s as any).programProgress = `${completedCourses} / ${totalSubjects}`;
+          const totalSubjects = programsMap[programEnrollment.programId] || 0;
+          (s as any).programProgress = totalSubjects > 0 ? `${completedCourses} / ${totalSubjects}` : `${completedCourses}`;
           (s as any).enrolledCoursesCount = completedCourses;
           (s as any).expectedGraduationDate =
             programEnrollment.expectedGraduationDate;
@@ -390,22 +400,104 @@ export class StudentsService {
       throw new NotFoundException('Student not found');
     }
 
+    const crypto = require('crypto');
+    const confirmToken = crypto.randomBytes(24).toString('hex');
+    const frontendBase = process.env.FRONTEND_URL || 'http://localhost:5175';
+    const confirmLink = `${frontendBase}/confirm-interview?token=${confirmToken}`;
+
+    let zoomMeetingUrl = interviewData.zoomMeetingUrl || '';
+    let zoomMeetingId: string | null = null;
+    if (!zoomMeetingUrl && organizationId) {
+      const { createZoomMeeting } = require('../../common/utils/zoom.util');
+      const zoomRes = await createZoomMeeting(this.userRepository.manager, organizationId, {
+        topic: `Admission Interview - ${student.fullName}`,
+        durationMinutes: 30,
+        fallbackUrl: '',
+      });
+      zoomMeetingUrl = zoomRes.joinUrl || '';
+      zoomMeetingId = zoomRes.meetingId || null;
+    }
+
     student.interviewStatus = 'SCHEDULED';
     student.interviewDetails = {
       ...(student.interviewDetails || {}),
       ...interviewData,
+      ...(zoomMeetingUrl ? { zoomMeetingUrl } : {}),
+      ...(zoomMeetingId ? { zoomMeetingId } : {}),
+      confirmToken,
+      confirmLink,
       scheduledAt: new Date(),
       scheduledBy: adminId,
     };
 
     await this.userRepository.save(student);
 
-    return { message: 'Interview scheduled successfully', student };
+    // A2: Attempt to email confirmation link if SMTP is configured
+    if (student.email && process.env.SMTP_HOST) {
+      try {
+        const nodemailer = require('nodemailer');
+        const transporter = nodemailer.createTransport({
+          host: process.env.SMTP_HOST,
+          port: Number(process.env.SMTP_PORT || 587),
+          secure: process.env.SMTP_SECURE === 'true',
+          auth: process.env.SMTP_USER
+            ? { user: process.env.SMTP_USER, pass: process.env.SMTP_PASS }
+            : undefined,
+        });
+        await transporter.sendMail({
+          from: process.env.SMTP_FROM || process.env.SMTP_USER || 'noreply@cotr.local',
+          to: student.email,
+          subject: 'Admission Interview Scheduled — Please Confirm',
+          text: `Hello ${student.fullName},\n\nYour admission interview has been scheduled${interviewData.scheduledDate ? ` for ${interviewData.scheduledDate}` : ''}${interviewData.scheduledTime ? ` at ${interviewData.scheduledTime}` : ''}.\n${zoomMeetingUrl ? `Meeting URL: ${zoomMeetingUrl}\n` : ''}\nPlease confirm your attendance using this one-time link:\n${confirmLink}\n`,
+        });
+      } catch {}
+    }
+
+    return { message: 'Interview scheduled successfully', confirmLink, zoomMeetingUrl, student };
   }
 
-  async confirmInterview(studentId: string) {
+  async confirmInterviewByToken(token: string) {
+    if (!token || typeof token !== 'string') {
+      throw new BadRequestException('Confirmation token is required');
+    }
+
+    const candidates = await this.userRepository.find({
+      where: { userType: 'STUDENT', isDeleted: false },
+    });
+    const student = candidates.find(
+      (u) => u.interviewDetails?.confirmToken === token,
+    );
+    if (!student) {
+      throw new NotFoundException('Invalid or expired interview confirmation link');
+    }
+
+    student.interviewStatus = 'CONFIRMED';
+    const nextDetails = { ...(student.interviewDetails || {}) };
+    delete nextDetails.confirmToken;
+    nextDetails.studentAccepted = true;
+    nextDetails.confirmedAt = new Date();
+    student.interviewDetails = nextDetails;
+
+    await this.userRepository.save(student);
+    return {
+      success: true,
+      message: 'Interview schedule confirmed successfully',
+      studentName: student.fullName,
+      scheduledDate: nextDetails.scheduledDate || null,
+      scheduledTime: nextDetails.scheduledTime || null,
+    };
+  }
+
+  async confirmInterview(studentId: string, organizationId?: string) {
+    const whereClause: any = {
+      id: studentId,
+      userType: 'STUDENT',
+      isDeleted: false,
+    };
+    if (organizationId) whereClause.organizationId = organizationId;
+
     const student = await this.userRepository.findOne({
-      where: { id: studentId, userType: 'STUDENT' },
+      where: whereClause,
     });
     if (!student) {
       throw new NotFoundException('Student not found');
@@ -432,6 +524,7 @@ export class StudentsService {
       batchId?: string;
       semesterId?: string;
       programId?: string;
+      ataStatus?: 'ATA' | 'NON_ATA';
       deferEnrollmentUntilPurchase?: boolean;
     },
   ) {
@@ -457,6 +550,9 @@ export class StudentsService {
       if (approvalData.programId) student.programId = approvalData.programId;
       if (approvalData.batchId) student.batchId = approvalData.batchId;
       if (approvalData.semesterId) student.semesterId = approvalData.semesterId;
+      if (approvalData.ataStatus === 'ATA' || approvalData.ataStatus === 'NON_ATA') {
+        student.ataStatus = approvalData.ataStatus;
+      }
       if (approvalData.admissionNotes) {
         student.interviewDetails = {
           ...(student.interviewDetails || {}),
@@ -512,20 +608,22 @@ export class StudentsService {
         // First student in this cohort: create on-demand
         const now = new Date();
 
-        // Calculate duration: customDurationYears for Country if available, else original program duration
+        // A14: ATA uses Country's customDurationYears if available; NON-ATA uses main program maxDurationYears
         let durationYears = program?.maxDurationYears || 3;
-        try {
-          const regionConfigRepo = this.dataSource.getRepository(RegionConfig);
-          const regConfig = await regionConfigRepo.findOne({
-            where: [
-              { programId: student.programId, regionName: countryStr, organizationId: student.organizationId },
-              { programId: student.programId, regionName: countryStr },
-            ],
-          });
-          if (regConfig && regConfig.customDurationYears) {
-            durationYears = regConfig.customDurationYears;
-          }
-        } catch (e) {}
+        if (ataTrack === 'ATA') {
+          try {
+            const regionConfigRepo = this.dataSource.getRepository(RegionConfig);
+            const regConfig = await regionConfigRepo.findOne({
+              where: [
+                { programId: student.programId, regionName: countryStr, organizationId: student.organizationId },
+                { programId: student.programId, regionName: countryStr },
+              ],
+            });
+            if (regConfig && regConfig.customDurationYears) {
+              durationYears = regConfig.customDurationYears;
+            }
+          } catch (e) {}
+        }
 
         const endDate = new Date(now);
         endDate.setFullYear(endDate.getFullYear() + durationYears);
@@ -606,6 +704,16 @@ export class StudentsService {
         console.warn(`Program enrollment sync skipped: ${err.message}`);
       }
     }
+
+    await logStudentActivity(
+      this.userRepository.manager,
+      student.organizationId,
+      student.id,
+      'STUDENT_APPROVED',
+      'Admission Approved',
+      { programId: student.programId, batchId: student.batchId, ataStatus: student.ataStatus },
+      adminId,
+    );
 
     return { message: 'Student admission approved successfully. Cohort and courses will be assigned upon first course purchase.', student };
   }
@@ -714,148 +822,7 @@ export class StudentsService {
       } catch (e) {}
     }
 
-    // Ensure active student with program has an assigned cohort batch
-    if (student.status === 'ACTIVE' && student.programId && !student.batchId) {
-      try {
-        const prog = await this.programRepository.findOne({ where: { id: student.programId } });
-        const countryStr = (student.customProfile as any)?.countryLivingIn || (student.customProfile as any)?.countryOfCitizenship || (student as any).region?.name;
-        const ataTrack = (student.ataStatus === 'ATA' || (student.customProfile as any)?.ataStatus === 'ATA') ? 'ATA' : 'NON-ATA';
-        const standardBatchName = computeStandardBatchName(prog?.name || '', prog?.degreeTitle, countryStr, ataTrack);
-
-        let activeBatch = await this.batchRepository.findOne({
-          where: [
-            { name: standardBatchName, programId: student.programId, organizationId },
-            { programId: student.programId, organizationId, status: In(['ACTIVE', 'UPCOMING']) },
-          ],
-          order: { createdAt: 'DESC' },
-        });
-
-        // Calculate duration: customDurationYears for Country if available, else original program duration
-        let durationYears = prog?.maxDurationYears || 3;
-        try {
-          const regionConfigRepo = this.dataSource.getRepository(RegionConfig);
-          const regConfig = await regionConfigRepo.findOne({
-            where: [
-              { programId: student.programId, regionName: countryStr, organizationId },
-              { programId: student.programId, regionName: countryStr },
-            ],
-          });
-          if (regConfig && regConfig.customDurationYears) {
-            durationYears = regConfig.customDurationYears;
-          }
-        } catch (e) {}
-
-        if (!activeBatch) {
-          const now = new Date();
-          const endDate = new Date(now);
-          endDate.setFullYear(endDate.getFullYear() + durationYears);
-          endDate.setDate(endDate.getDate() - 1);
-
-          activeBatch = this.batchRepository.create({
-            organizationId,
-            programId: student.programId,
-            name: standardBatchName,
-            degreeName: prog?.name || 'Degree Program',
-            totalSemesters: prog?.totalSemesters || 1,
-            totalCreditsRequired: 0,
-            courseMappings: [],
-            startDate: now,
-            endDate: endDate,
-            status: 'ACTIVE',
-            currentEnrolledCount: 1,
-          });
-          activeBatch = await this.batchRepository.save(activeBatch);
-        } else {
-          activeBatch.currentEnrolledCount = (activeBatch.currentEnrolledCount || 0) + 1;
-          if (!activeBatch.endDate) {
-            const sDate = activeBatch.startDate ? new Date(activeBatch.startDate) : new Date();
-            const eDate = new Date(sDate);
-            eDate.setFullYear(eDate.getFullYear() + durationYears);
-            eDate.setDate(eDate.getDate() - 1);
-            activeBatch.endDate = eDate;
-          }
-          await this.batchRepository.save(activeBatch);
-        }
-
-        student.batchId = activeBatch.id;
-        await this.userRepository.update({ id: studentId }, { batchId: activeBatch.id });
-
-        // Ensure program enrollment exists
-        let progEnroll = await this.enrollmentRepository.findOne({
-          where: { studentId: student.id, programId: student.programId, courseId: IsNull() },
-        });
-        if (!progEnroll) {
-          progEnroll = this.enrollmentRepository.create({
-            organizationId,
-            studentId: student.id,
-            programId: student.programId,
-            batchId: activeBatch.id,
-            status: 'ACTIVE',
-            paymentStatus: 'PAID',
-            source: 'ADMIN_ENROLL',
-            createdAt: new Date(),
-            updatedAt: new Date(),
-          });
-          await this.enrollmentRepository.save(progEnroll);
-        } else if (progEnroll.batchId !== activeBatch.id) {
-          progEnroll.batchId = activeBatch.id;
-          await this.enrollmentRepository.save(progEnroll);
-        }
-      } catch (e) {}
-    }
-
-    // 2. Auto-heal missing course enrollments for active students with program
-    if (student.status === 'ACTIVE' && student.programId) {
-      try {
-        const existingCoursesCount = await this.enrollmentRepository
-          .createQueryBuilder('e')
-          .where('e.studentId = :studentId', { studentId })
-          .andWhere('e.organizationId = :organizationId', { organizationId })
-          .andWhere('e.courseId IS NOT NULL')
-          .getCount();
-
-        if (existingCoursesCount === 0) {
-          const semesterRepo = this.dataSource.getRepository(Semester);
-          const mappingRepo = this.dataSource.getRepository(ProgramCourseMapping);
-          
-          let activeSem = student.semesterId 
-            ? await semesterRepo.findOne({ where: { id: student.semesterId, organizationId } })
-            : await semesterRepo.findOne({ where: { programId: student.programId, organizationId }, order: { createdAt: 'ASC' } });
-          
-          if (!activeSem) {
-            activeSem = await semesterRepo.findOne({ where: { organizationId }, order: { createdAt: 'ASC' } });
-          }
-
-          if (activeSem) {
-            const mappings = await mappingRepo.find({
-              where: [
-                { programId: student.programId, semesterId: activeSem.id, organizationId },
-                { semesterId: activeSem.id, organizationId }
-              ]
-            });
-            const cIds = mappings.map(m => m.courseId).filter(Boolean);
-            for (const cId of cIds) {
-              const crsEnrollment = this.enrollmentRepository.create({
-                studentId,
-                courseId: cId,
-                programId: student.programId,
-                semesterId: activeSem.id,
-                organizationId,
-                batchId: student.batchId,
-                status: 'ACTIVE',
-                paymentStatus: 'PAID',
-                source: 'ADMIN_ENROLL',
-              });
-              await this.enrollmentRepository.save(crsEnrollment);
-            }
-          }
-        }
-      } catch (err: any) {
-        console.warn(`Auto-heal enrollments skipped for student ${studentId}: ${err.message}`);
-      }
-    }
-
-    // 2. Fetch Enrollments
+    // 2. Fetch Enrollments (read-only: never write batches or enrollments on profile view)
     const enrollments = await this.enrollmentRepository.find({
       where: {
         studentId,
@@ -1089,54 +1056,75 @@ export class StudentsService {
     });
 
     const validCourseIds = new Set(courses.map((c: any) => c.id));
-    const filteredEnrollments = enrollments
-      .filter((e) => validCourseIds.has(e.courseId))
-      .map((e) => {
-        const totalL = totalLessonsMap.get(e.courseId) || 0;
-        const compL = completedLessonsMap.get(e.courseId) || 0;
-        const progPct = totalL > 0 ? Math.round((compL / totalL) * 100) : 0;
+    const filteredEnrollments = await Promise.all(
+      enrollments
+        .filter((e) => validCourseIds.has(e.courseId))
+        .map(async (e) => {
+          const totalL = totalLessonsMap.get(e.courseId) || 0;
+          const compL = completedLessonsMap.get(e.courseId) || 0;
+          const progPct = totalL > 0 ? Math.round((compL / totalL) * 100) : 0;
 
-        const matchedCourse = courses.find((c: any) => c.id === e.courseId);
-
-        return {
-          ...e,
-          progressPercentage: progPct,
-          courseId: matchedCourse || e.courseId,
-          course: matchedCourse || null,
-          courseTitle: matchedCourse?.title || '',
-          thumbnailUrl: matchedCourse?.thumbnailUrl || null,
-          thumbnail: matchedCourse?.thumbnailUrl || null,
-          program: programs.find((p) => p.id === e.programId)
-            ? {
-                ...programs.find((p) => p.id === e.programId),
-                expectedGraduationDate:
-                  enrollments.find(
-                    (pe) => pe.programId === e.programId && !pe.courseId,
-                  )?.expectedGraduationDate || null,
-              }
-            : null,
-          batch: batches.find((b) => b.id === e.batchId) || null,
-          semester:
+          const matchedCourse = courses.find((c: any) => c.id === e.courseId);
+          const matchedSem =
             semesters.find(
               (s) =>
                 s.id ===
                 (e.semesterId ||
                   courses.find((c: any) => c.id === e.courseId)?.semesterId),
-            ) || null,
-          grade: offlineGrades.find((g) => g.courseId === e.courseId) || null,
-          completedLessonIds: Array.from(completedLessonIdsSet),
-          curriculum: {
-            videos: {
-              total: totalVideosMap.get(e.courseId) || 0,
-              completed: completedVideosMap.get(e.courseId) || 0,
+            ) || null;
+          const rawGrade = offlineGrades.find((g) => g.courseId === e.courseId) || null;
+          const subjectResult = await computeSubjectResult(
+            this.enrollmentRepository.manager,
+            organizationId,
+            studentId,
+            e.courseId,
+            matchedSem?.id || e.semesterId || null,
+          );
+
+          return {
+            ...e,
+            progressPercentage: progPct,
+            courseId: matchedCourse || e.courseId,
+            course: matchedCourse || null,
+            courseTitle: matchedCourse?.title || '',
+            thumbnailUrl: matchedCourse?.thumbnailUrl || null,
+            thumbnail: matchedCourse?.thumbnailUrl || null,
+            program: programs.find((p) => p.id === e.programId)
+              ? {
+                  ...programs.find((p) => p.id === e.programId),
+                  expectedGraduationDate:
+                    enrollments.find(
+                      (pe) => pe.programId === e.programId && !pe.courseId,
+                    )?.expectedGraduationDate || null,
+                }
+              : null,
+            batch: batches.find((b) => b.id === e.batchId) || null,
+            semester: matchedSem,
+            grade: rawGrade
+              ? {
+                  ...rawGrade,
+                  totalScore: subjectResult?.totalScore ?? rawGrade.totalScore,
+                  grade: subjectResult?.grade ?? rawGrade.grade,
+                  passed: subjectResult?.passed ?? false,
+                  passingMarks: subjectResult?.passingMarks ?? 0,
+                  weightage: subjectResult?.weightage,
+                }
+              : null,
+            subjectResult,
+            completedLessonIds: Array.from(completedLessonIdsSet),
+            curriculum: {
+              videos: {
+                total: totalVideosMap.get(e.courseId) || 0,
+                completed: completedVideosMap.get(e.courseId) || 0,
+              },
+              exams: {
+                total: totalExamsMap.get(e.courseId) || 0,
+                completed: completedExamsMap.get(e.courseId) || 0,
+              },
             },
-            exams: {
-              total: totalExamsMap.get(e.courseId) || 0,
-              completed: completedExamsMap.get(e.courseId) || 0,
-            },
-          },
-        };
-      });
+          };
+        }),
+    );
 
     let attempts: any[] = [];
     if (validCourseIds.size > 0) {
@@ -1205,14 +1193,93 @@ export class StudentsService {
       console.warn('Video quiz answers query:', err.message);
     }
 
+    // V2: Load payments & admission history, and A11 activity log
+    let payments: any[] = [];
+    try {
+      payments = await this.dataSource.query(
+        `SELECT p.*, c.title AS courseTitle, pr.name AS programName
+         FROM payments p
+         LEFT JOIN courses c ON c.id = p.courseId
+         LEFT JOIN programs pr ON pr.id = p.programId
+         WHERE p.studentId = ? AND p.organizationId = ?
+         ORDER BY p.createdAt DESC`,
+        [studentId, organizationId],
+      );
+    } catch {}
+
+    let activityLog: any[] = [];
+    try {
+      activityLog = await this.dataSource.query(
+        `SELECT * FROM student_activity_log
+         WHERE studentId = ? AND organizationId = ?
+         ORDER BY createdAt DESC LIMIT 100`,
+        [studentId, organizationId],
+      );
+    } catch {}
+
     return {
       profile: student,
       enrollments: filteredEnrollments,
       examResults: attempts,
+      payments,
+      admission: {
+        registeredAt: student.createdAt,
+        status: student.status,
+        interviewStatus: student.interviewStatus,
+        interviewDetails: student.interviewDetails || {},
+        approvedBy: (student as any).approvedBy || null,
+        approvedAt: (student as any).approvedAt || null,
+        rejectedBy: (student as any).rejectedBy || null,
+        rejectedAt: (student as any).rejectedAt || null,
+        rejectionReason: (student as any).rejectionReason || null,
+      },
+      activityLog,
       stats: {
         totalCourses: filteredEnrollments.length,
         totalExamsAttempted: attempts.length,
+        totalPayments: payments.length,
       },
+    };
+  }
+
+  async getStudentJourney(organizationId: string, studentId: string) {
+    const [payments, activityLog, progEnrolls, cyclicRows] = await Promise.all([
+      this.dataSource.query(
+        `SELECT p.id, p.amount, p.currency, p.status, p.paidAt, p.createdAt, p.invoiceNumber, c.title AS courseTitle
+         FROM payments p LEFT JOIN courses c ON c.id = p.courseId
+         WHERE p.studentId = ? AND p.organizationId = ? ORDER BY p.createdAt DESC`,
+        [studentId, organizationId],
+      ),
+      this.dataSource.query(
+        `SELECT * FROM student_activity_log
+         WHERE studentId = ? AND organizationId = ? ORDER BY createdAt DESC LIMIT 100`,
+        [studentId, organizationId],
+      ),
+      this.dataSource.query(
+        `SELECT e.expectedGraduationDate, b.name AS batchName, b.endDate AS batchEndDate
+         FROM enrollments e LEFT JOIN academic_batches b ON b.id = e.batchId
+         WHERE e.studentId = ? AND e.organizationId = ? AND e.courseId IS NULL
+         ORDER BY e.createdAt ASC LIMIT 1`,
+        [studentId, organizationId],
+      ),
+      this.dataSource.query(
+        `SELECT currentSemesterNumber, currentCycleRound, status FROM student_cyclic_progress
+         WHERE studentId = ? AND organizationId = ? LIMIT 1`,
+        [studentId, organizationId],
+      ),
+    ]);
+
+    const deadline = progEnrolls?.[0]?.expectedGraduationDate || progEnrolls?.[0]?.batchEndDate || null;
+    const daysLeft = deadline ? Math.ceil((new Date(deadline).getTime() - Date.now()) / (1000 * 60 * 60 * 24)) : null;
+
+    return {
+      deadline,
+      daysLeft,
+      batchName: progEnrolls?.[0]?.batchName || null,
+      currentSemesterNumber: cyclicRows?.[0]?.currentSemesterNumber || 1,
+      currentCycleRound: cyclicRows?.[0]?.currentCycleRound || 1,
+      payments,
+      activityLog,
     };
   }
 }

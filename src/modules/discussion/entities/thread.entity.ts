@@ -53,6 +53,24 @@ export class Thread {
   @Column({ type: 'boolean', nullable: true, default: false })
   isResolved: boolean;
 
+  @Column({ type: 'int', nullable: true })
+  videoTimeSeconds: number | null;
+
+  @Column({ type: 'boolean', nullable: false, default: false })
+  isPrivate: boolean;
+
+  @Column({ type: 'boolean', nullable: false, default: false })
+  isAnnouncement: boolean;
+
+  @Column({ type: 'boolean', nullable: false, default: false })
+  isPinned: boolean;
+
+  @Column({ type: 'boolean', nullable: false, default: false })
+  isLocked: boolean;
+
+  @Column({ type: 'boolean', nullable: false, default: false })
+  isHidden: boolean;
+
   @Column({ type: 'boolean', nullable: true, default: false })
   isDeleted: boolean;
 

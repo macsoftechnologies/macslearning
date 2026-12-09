@@ -76,7 +76,7 @@ export class User {
 
   @Column({
     type: 'enum',
-    enum: ['NOT_REQUIRED', 'PENDING', 'SCHEDULED', 'COMPLETED', 'REJECTED'],
+    enum: ['NOT_REQUIRED', 'PENDING', 'SCHEDULED', 'CONFIRMED', 'COMPLETED', 'REJECTED'],
     default: 'PENDING',
   })
   interviewStatus: string;

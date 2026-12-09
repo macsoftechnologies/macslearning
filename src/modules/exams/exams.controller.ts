@@ -246,6 +246,7 @@ export class ExamsController {
       req.user.organizationId,
       examId,
       attemptId,
+      req.user,
     );
   }
 
@@ -260,6 +261,7 @@ export class ExamsController {
       req.user.organizationId,
       examId,
       attemptId,
+      req.user,
     );
   }
 
@@ -278,6 +280,7 @@ export class ExamsController {
       attemptId,
       body.questionId,
       body.marks,
+      req.user,
     );
   }
 
@@ -363,6 +366,22 @@ export class ExamsController {
       req.user.organizationId,
       resultId,
       req.user.userId,
+    );
+  }
+
+  @Post('exams/:examId/grant-attempt')
+  @Roles('SUPER_ADMIN', 'ORG_USER')
+  async grantAttempt(
+    @Request() req: any,
+    @Param('examId') examId: string,
+    @Body() body: { studentId: string; reason?: string },
+  ) {
+    return this.examsService.grantExtraAttempt(
+      req.user.organizationId,
+      req.user.userId,
+      examId,
+      body.studentId,
+      body.reason,
     );
   }
 }

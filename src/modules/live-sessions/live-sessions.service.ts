@@ -4,6 +4,7 @@ import { Repository, In } from 'typeorm';
 import { SubjectLiveSession } from './entities/subject-live-session.entity';
 import { Course } from '../courses/entities/course.entity';
 import { AcademicBatch } from '../transcripts/entities/academic-batch.entity';
+import { createZoomMeeting } from '../../common/utils/zoom.util';
 import { Enrollment } from '../enrollment/entities/enrollment.entity';
 import { User } from '../users/entities/user.entity';
 
@@ -94,9 +95,26 @@ export class LiveSessionsService {
     }
 
     const meetingType = data.meetingType || (data.studentId ? 'SINGLE_STUDENT' : 'BATCH');
+    const orgId = organizationId || data.organizationId || 'default';
+    const title = data.title || `Live Call ${data.sessionNumber || 1} of 5`;
+
+    let meetingUrl = data.meetingUrl || '';
+    let zoomMeetingId: string | null = data.zoomMeetingId || null;
+    let zoomHostUrl: string | null = null;
+
+    if (!meetingUrl) {
+      const zoomRes = await createZoomMeeting(this.sessionRepo.manager, orgId, {
+        topic: title,
+        durationMinutes: Number(data.durationMinutes) || 60,
+        fallbackUrl: meetingUrl,
+      });
+      meetingUrl = zoomRes.joinUrl;
+      zoomMeetingId = zoomRes.meetingId;
+      zoomHostUrl = zoomRes.hostUrl;
+    }
 
     const session = this.sessionRepo.create({
-      organizationId: organizationId || data.organizationId || 'default',
+      organizationId: orgId,
       batchId: data.batchId || null,
       programId: data.programId || null,
       courseId: data.courseId || null,
@@ -105,10 +123,12 @@ export class LiveSessionsService {
       facultyId: data.facultyId || null,
       studentId: data.studentId || null,
       hostType: 'ADMIN',
-      title: data.title || `Live Call ${data.sessionNumber || 1} of 5`,
+      title,
       scheduledDate: new Date(data.scheduledDate),
       scheduledTime: data.scheduledTime,
-      meetingUrl: data.meetingUrl || '',
+      meetingUrl,
+      zoomMeetingId,
+      zoomHostUrl,
       agenda: data.agenda || '',
       status: 'SCHEDULED',
       attendeeStudentIds: JSON.stringify([]),

@@ -64,6 +64,15 @@ export class Organization {
     accessToken?: string;
   };
 
+  @Column({ type: 'json', nullable: true })
+  paymentConfig: {
+    provider?: 'STRIPE' | 'DUMMY';
+    stripePublishableKey?: string;
+    stripeSecretKeyEncrypted?: string;
+    stripeWebhookSecretEncrypted?: string;
+    isTestOrganization?: boolean;
+  };
+
   /*
   @Column({
     type: 'enum',

@@ -2,9 +2,14 @@ import {
   Injectable,
   NotFoundException,
   BadRequestException,
+  ForbiddenException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository, In } from 'typeorm';
+import { Repository, In, IsNull } from 'typeorm';
+import { assertAtaDeadlineNotExpired } from '../../common/utils/ata-deadline.util';
+import { decryptSecret } from '../../common/utils/crypto.util';
+import { createStripeCheckoutSession } from '../../common/utils/stripe.util';
+import { logStudentActivity } from '../../common/utils/activity-log.util';
 import { PaginationQueryDto } from '../../common/dto/pagination.dto';
 import { createPaginatedResponse } from '../../common/utils/pagination.util';
 import { v4 as uuidv4 } from 'uuid';
@@ -48,6 +53,19 @@ export class EnrollmentService {
     private notificationsService: NotificationsService,
   ) {}
 
+  async getStudentRegionId(
+    studentId: string,
+    organizationId: string,
+    fallbackRegionId?: string,
+  ): Promise<string | undefined> {
+    if (!studentId) return fallbackRegionId;
+    const student = await this.userRepository.findOne({
+      where: { id: studentId, organizationId },
+      select: { id: true, regionId: true },
+    });
+    return student?.regionId || fallbackRegionId;
+  }
+
   async enrollStudent(
     studentId: string,
     organizationId: string,
@@ -70,6 +88,43 @@ export class EnrollmentService {
     if (!course) {
       throw new NotFoundException('Course not found');
     }
+
+    // D1: Thesis-based programs (e.g. D.Min) do not buy semester courses
+    if (student?.programId) {
+      const progRows = await this.enrollmentRepository.manager.query(
+        `SELECT programType FROM programs WHERE id = ? LIMIT 1`,
+        [student.programId],
+      );
+      if (progRows?.[0]?.programType === 'THESIS_BASED') {
+        throw new ForbiddenException(
+          'Thesis-based programs do not use course purchases. Please submit your theses under My Theses.',
+        );
+      }
+    }
+
+    // A1: Department rule — student can only enroll in courses belonging to their selected program
+    if (student?.programId) {
+      let belongsToProgram = course.programId === student.programId;
+      if (!belongsToProgram) {
+        const mapped = await this.mappingRepository.findOne({
+          where: { organizationId, programId: student.programId, courseId: course.id },
+        });
+        belongsToProgram = !!mapped;
+      }
+      if (!belongsToProgram) {
+        throw new ForbiddenException(
+          'You can only enroll in courses belonging to your selected department/program',
+        );
+      }
+    }
+
+    // S1: ATA deadline check
+    await assertAtaDeadlineNotExpired(
+      this.enrollmentRepository.manager,
+      organizationId,
+      studentId,
+      course.programId || student?.programId,
+    );
 
     const existingEnrollment = await this.enrollmentRepository.findOne({
       where: { organizationId, studentId, courseId, status: 'ACTIVE' },
@@ -240,9 +295,35 @@ export class EnrollmentService {
       throw new NotFoundException('Program not found');
     }
 
+    // D1: Thesis-based programs (e.g. D.Min) do not buy semester courses
+    if ((program as any).programType === 'THESIS_BASED') {
+      throw new ForbiddenException(
+        'Thesis-based programs do not use semester course enrollment. Please submit your theses under My Theses.',
+      );
+    }
+
     if (!selectedCourseIds || !selectedCourseIds.length) {
       throw new BadRequestException('No courses selected for this program');
     }
+
+    const student = await this.userRepository.findOne({
+      where: { id: studentId, organizationId },
+    });
+
+    // A1: Department rule — reject when programId is not the student's selected programId
+    if (student?.programId && student.programId !== programId) {
+      throw new ForbiddenException(
+        'You can only enroll in courses belonging to your selected department/program',
+      );
+    }
+
+    // S1: ATA deadline check
+    await assertAtaDeadlineNotExpired(
+      this.enrollmentRepository.manager,
+      organizationId,
+      studentId,
+      programId,
+    );
 
     // 1. Fetch all selected courses for this program
     const courses = await this.courseRepository.find({
@@ -253,50 +334,56 @@ export class EnrollmentService {
       throw new BadRequestException('No valid courses found for this program');
     }
 
-    const student = await this.userRepository.findOne({
-      where: { id: studentId, organizationId },
+    // A1: Verify every selected course belongs to this program (via course.programId or program_course_mappings)
+    const progMappings = await this.mappingRepository.find({
+      where: { organizationId, programId },
     });
+    const mappedCourseIds = new Set(progMappings.map((m) => String(m.courseId)));
+    for (const c of courses) {
+      if (c.programId !== programId && !mappedCourseIds.has(String(c.id))) {
+        throw new ForbiddenException(
+          `Course "${c.title || c.id}" does not belong to your selected program`,
+        );
+      }
+    }
 
-    // ATA Track Strict Enforcement: Validate that selected courses belong ONLY to active semester (or allowed backlogs)
+    // ATA Track Strict Enforcement: Validate that selected courses belong ONLY to active semester (A5 & S4)
+    let ataBacklogIds: string[] = [];
     if (student?.ataStatus === 'ATA') {
-      let cyclicProgress = await this.cyclicProgressRepository.findOne({
+      const cyclicProgress = await this.cyclicProgressRepository.findOne({
         where: { organizationId, studentId, programId },
       });
 
       const activeSemesterNumber = cyclicProgress?.currentSemesterNumber || 1;
-      const currentCycleRound = cyclicProgress?.currentCycleRound || 1;
-      const backlogIds: string[] = cyclicProgress?.backlogCourseIds
+      ataBacklogIds = cyclicProgress?.backlogCourseIds
         ? (typeof cyclicProgress.backlogCourseIds === 'string'
             ? JSON.parse(cyclicProgress.backlogCourseIds)
             : cyclicProgress.backlogCourseIds)
         : [];
 
-      // Fetch all semesters for this program
+      // A5: Look up semesters by semesterNumber (ordered by semesterNumber ASC, createdAt ASC)
       const semesters = await this.semesterRepository.find({
         where: { organizationId, programId },
-        order: { createdAt: 'ASC' },
+        order: { semesterNumber: 'ASC', createdAt: 'ASC' },
       });
 
-      const activeSemester = semesters[activeSemesterNumber - 1] || semesters[0];
+      const activeSemester =
+        semesters.find((s) => Number(s.semesterNumber) === Number(activeSemesterNumber)) ||
+        semesters[activeSemesterNumber - 1] ||
+        semesters[0];
 
       if (activeSemester) {
         const mappings = await this.mappingRepository.find({
           where: { organizationId, programId, semesterId: activeSemester.id },
         });
+        // S4: Only courses in the active semester are buyable/retakeable now
         const allowedCourseIds = new Set<string>(mappings.map((m) => m.courseId));
-
-        // If in cycle round > 1, backlogs can be re-taken
-        if (currentCycleRound > 1) {
-          for (const bId of backlogIds) {
-            allowedCourseIds.add(bId);
-          }
-        }
 
         const semLabel = activeSemester.name || `Semester ${activeSemesterNumber}`;
         for (const courseId of selectedCourseIds) {
           if (!allowedCourseIds.has(courseId)) {
             throw new BadRequestException(
-              `ATA Accreditation Guard: As an ATA student in ${semLabel}, you can only enroll in courses scheduled for this active term. Courses in future semesters are locked until cohort rollover.`,
+              `ATA Accreditation Guard: As an ATA student in ${semLabel}, you can only enroll in courses scheduled for this active term.`,
             );
           }
         }
@@ -336,14 +423,21 @@ export class EnrollmentService {
 
     let autoBatchId: string | undefined = undefined;
 
-    const regionConfigs = await this.batchRepository.manager.query(
-      `SELECT * FROM region_configs WHERE programId = ? AND regionName = ?`,
-      [programId, regionNameRaw]
-    );
+    const regionConfigs = regionId
+      ? await this.batchRepository.manager.query(
+          `SELECT * FROM region_configs WHERE programId = ? AND (regionId = ? OR regionName = ?) LIMIT 1`,
+          [programId, regionId, regionNameRaw]
+        )
+      : await this.batchRepository.manager.query(
+          `SELECT * FROM region_configs WHERE programId = ? AND regionName = ? LIMIT 1`,
+          [programId, regionNameRaw]
+        );
 
     const config = regionConfigs.length > 0 ? regionConfigs[0] : null;
 
-    if (config && config.customDurationYears) {
+    // A14: Only ATA students use region_configs.customDurationYears; NON-ATA uses program.maxDurationYears
+    const isAtaStudent = student?.ataStatus === 'ATA';
+    if (isAtaStudent && config && config.customDurationYears) {
       const gradDate = new Date();
       gradDate.setFullYear(gradDate.getFullYear() + config.customDurationYears);
       gradDate.setDate(gradDate.getDate() - 1);
@@ -374,7 +468,8 @@ export class EnrollmentService {
         const endDateInt = parseInt(range.endDate || '31');
         
         let fallsIn = false;
-        
+        let batchStartYear = currentYear;
+
         if (startMonthIdx <= endMonthIdx) {
            if (currentMonth > startMonthIdx && currentMonth < endMonthIdx) {
               fallsIn = true;
@@ -385,34 +480,50 @@ export class EnrollmentService {
            } else if (currentMonth === endMonthIdx) {
               if (currentDay <= endDateInt) fallsIn = true;
            }
+        } else {
+           // A4: Cross-year range (e.g. December to March)
+           if (currentMonth > startMonthIdx || currentMonth < endMonthIdx) {
+              fallsIn = true;
+           } else if (currentMonth === startMonthIdx) {
+              if (currentDay >= startDateInt) fallsIn = true;
+           } else if (currentMonth === endMonthIdx) {
+              if (currentDay <= endDateInt) fallsIn = true;
+           }
+           if (fallsIn && currentMonth <= endMonthIdx) {
+              batchStartYear = currentYear - 1;
+           }
         }
         
         if (fallsIn) {
-          targetRange = { ...range, startMonthIdx, endMonthIdx, startDateInt, endDateInt };
+          targetRange = { ...range, startMonthIdx, endMonthIdx, startDateInt, endDateInt, batchStartYear };
           break;
         }
       }
 
       if (!targetRange && batchRanges.length > 0) {
         const r = batchRanges[0];
-        targetRange = { ...r, startMonthIdx: monthNames.indexOf(r.startMonth), endMonthIdx: monthNames.indexOf(r.endMonth), startDateInt: parseInt(r.startDate || '1'), endDateInt: parseInt(r.endDate || '31') };
+        const sIdx = monthNames.indexOf(r.startMonth);
+        const eIdx = monthNames.indexOf(r.endMonth);
+        const bYear = sIdx > eIdx && currentMonth <= eIdx ? currentYear - 1 : currentYear;
+        targetRange = { ...r, startMonthIdx: sIdx, endMonthIdx: eIdx, startDateInt: parseInt(r.startDate || '1'), endDateInt: parseInt(r.endDate || '31'), batchStartYear: bYear };
       }
 
       if (targetRange) {
         const startShort = targetRange.startMonth.substring(0,3);
         const endShort = targetRange.endMonth.substring(0,3);
         const progTag = program?.name ? ` (${program.name})` : '';
-        const batchName = `${startShort}-${endShort} ${currentYear}${regionNameStr}${progTag}`;
+        const bYear = targetRange.batchStartYear || currentYear;
+        const batchName = `${startShort}-${endShort} ${bYear}${regionNameStr}${progTag}`;
         
         let activeBatch = await this.batchRepository.findOne({
           where: { organizationId, programId, name: batchName }
         });
         
         if (!activeBatch) {
-          const startDateObj = new Date(currentYear, targetRange.startMonthIdx, targetRange.startDateInt);
+          const startDateObj = new Date(bYear, targetRange.startMonthIdx, targetRange.startDateInt);
           
           let durationYears = program.maxDurationYears || 0;
-          if (config && config.customDurationYears) {
+          if (isAtaStudent && config && config.customDurationYears) {
              durationYears = config.customDurationYears;
           }
           
@@ -431,86 +542,204 @@ export class EnrollmentService {
         }
         autoBatchId = activeBatch.id;
         
-        // Sync the student's graduation date directly with the batch's end date
-        expectedGraduationDate = activeBatch.endDate;
+        // Sync ATA student's graduation date directly with the batch's end date
+        if (isAtaStudent && activeBatch.endDate) {
+          expectedGraduationDate = activeBatch.endDate;
+        }
       }
     }
 
-    // 3. Create a SINGLE program enrollment
-    const programEnrollment = this.enrollmentRepository.create({
-      organizationId,
-      studentId,
-      courseId: undefined,
-      programId,
-      batchId: autoBatchId,
-      semesterId: undefined,
-      paymentStatus: 'NOT_APPLICABLE',
-      source: 'SELF_ENROLL',
-      paymentModel: 'PAY_PER_COURSE',
-      expectedGraduationDate,
-      paymentId: undefined,
-      expiresAt,
+    // S2: Reuse existing program enrollment (batchId & expectedGraduationDate) if already exists
+    let existingProgramEnrollment = await this.enrollmentRepository.findOne({
+      where: {
+        organizationId,
+        studentId,
+        programId,
+        courseId: IsNull(),
+        status: In(['ACTIVE', 'COMPLETED']),
+      },
+      order: { createdAt: 'ASC' },
     });
 
-    await this.enrollmentRepository.save(programEnrollment);
+    if (existingProgramEnrollment) {
+      if (existingProgramEnrollment.batchId) {
+        autoBatchId = existingProgramEnrollment.batchId;
+      }
+      if (existingProgramEnrollment.expectedGraduationDate) {
+        expectedGraduationDate = existingProgramEnrollment.expectedGraduationDate;
+      }
+    }
 
-    // 4. Update enrolled count for program (if tracking on program level)
-    // Currently no enrolledCount on program, we could add it later if needed.
+    // S3 & S4 & P1: Skip courses the student already owns as paid/free ACTIVE or COMPLETED; allow re-checkout for PENDING Stripe checkouts
+    const existingCourseEnrollments = await this.enrollmentRepository.find({
+      where: {
+        organizationId,
+        studentId,
+        courseId: In(selectedCourseIds),
+      },
+      order: { createdAt: 'ASC' },
+    });
+    const activeOwnedCourseIds = new Set(
+      existingCourseEnrollments
+        .filter((e) => (e.status === 'ACTIVE' || e.status === 'COMPLETED') && e.paymentStatus !== 'PENDING')
+        .map((e) => String(e.courseId)),
+    );
+    const pendingAbandonedEnrollIds = existingCourseEnrollments
+      .filter((e) => e.paymentStatus === 'PENDING')
+      .map((e) => e.id);
+    const pendingAbandonedPaymentIds = existingCourseEnrollments
+      .filter((e) => e.paymentStatus === 'PENDING' && e.paymentId)
+      .map((e) => e.paymentId as string);
+    const inactivePriorEnrollmentMap = new Map<string, Enrollment>();
+    for (const e of existingCourseEnrollments) {
+      if (e.courseId && e.status !== 'ACTIVE' && e.status !== 'COMPLETED') {
+        inactivePriorEnrollmentMap.set(String(e.courseId), e);
+      }
+    }
+    const coursesToEnrollIds = selectedCourseIds.filter(
+      (cId) => !activeOwnedCourseIds.has(String(cId)),
+    );
 
-    let enrollmentsCount = 1;
-
+    let enrollmentsCount = 0;
     let totalAmountPaid = 0;
 
-    // 5. Create Course Enrollments for selected courses
-    if (selectedCourseIds && selectedCourseIds.length > 0) {
-      for (const courseId of selectedCourseIds) {
-        // verify course is in program
-        const c = courses.find(c => c.id === courseId);
-        if (c) {
-          let amount = 0;
-          let currency = 'USD';
-          let isPaid = false;
+    // P1: Load organization paymentConfig (STRIPE vs DUMMY)
+    const orgRows = await this.enrollmentRepository.manager.query(
+      `SELECT paymentConfig FROM organizations WHERE id = ? LIMIT 1`,
+      [organizationId],
+    );
+    let paymentConfig = orgRows?.[0]?.paymentConfig;
+    if (typeof paymentConfig === 'string') {
+      try { paymentConfig = JSON.parse(paymentConfig); } catch { paymentConfig = {}; }
+    }
+    paymentConfig = paymentConfig || {};
+    const useStripe = paymentConfig.provider === 'STRIPE';
+    if (!useStripe && process.env.NODE_ENV === 'production' && !paymentConfig.isTestOrganization) {
+      throw new BadRequestException(
+        'Dummy payments are disabled in production unless this organization is marked as a test organization.',
+      );
+    }
 
-          // 1. Check regional price
-          if (regionId && c.regionalPrices) {
-            let parsedPrices = c.regionalPrices;
-            if (typeof parsedPrices === 'string') {
-              try { parsedPrices = JSON.parse(parsedPrices); } catch (e) {}
-            }
-            if (Array.isArray(parsedPrices)) {
-              const rp = parsedPrices.find(
-                (p: any) =>
-                  p.regionId === regionId ||
-                  (p.regionId && p.regionId._id === regionId) ||
-                  (p.regionId && p.regionId.id === regionId),
-              );
-              if (rp && rp.price !== undefined && rp.price !== null) {
-                amount = parseFloat(rp.price) || 0;
-                currency = rp.currency || 'USD';
-                isPaid = true;
-              }
+    const pendingStripePayments: { paymentId: string; name: string; amountMajor: number; currency: string }[] = [];
+
+    // S3: Save program enrollment (only on first purchase), all payments, and all course enrollments in one transaction
+    await this.enrollmentRepository.manager.transaction(async (tx) => {
+      const enrollRepo = tx.getRepository(Enrollment);
+      const payRepo = tx.getRepository(Payment);
+      const crsRepo = tx.getRepository(Course);
+      const cyclicRepo = tx.getRepository(StudentCyclicProgress);
+
+      if (pendingAbandonedPaymentIds.length > 0) {
+        await payRepo.update(
+          { id: In(pendingAbandonedPaymentIds), status: 'PENDING' },
+          { status: 'FAILED' },
+        );
+      }
+      if (pendingAbandonedEnrollIds.length > 0) {
+        await enrollRepo.delete({ id: In(pendingAbandonedEnrollIds) });
+      }
+
+      if (!existingProgramEnrollment) {
+        const programEnrollment = enrollRepo.create({
+          organizationId,
+          studentId,
+          courseId: undefined,
+          programId,
+          batchId: autoBatchId,
+          semesterId: undefined,
+          paymentStatus: 'NOT_APPLICABLE',
+          source: 'SELF_ENROLL',
+          paymentModel: 'PAY_PER_COURSE',
+          expectedGraduationDate,
+          paymentId: undefined,
+          expiresAt,
+        });
+        await enrollRepo.save(programEnrollment);
+        enrollmentsCount++;
+      }
+
+      for (const courseId of coursesToEnrollIds) {
+        const c = courses.find((item) => item.id === courseId);
+        if (!c) continue;
+
+        // S4: If student already purchased this subject previously (e.g. backlog retake), reactivate at no charge
+        const priorInactive = inactivePriorEnrollmentMap.get(String(c.id));
+        if (priorInactive || ataBacklogIds.includes(String(c.id))) {
+          if (priorInactive) {
+            priorInactive.status = 'ACTIVE';
+            priorInactive.batchId = autoBatchId || priorInactive.batchId;
+            await enrollRepo.save(priorInactive);
+            enrollmentsCount++;
+            continue;
+          }
+        }
+
+        let amount = 0;
+        let currency = 'USD';
+        let isPaid = false;
+
+        // 1. Check regional price
+        if (regionId && c.regionalPrices) {
+          let parsedPrices = c.regionalPrices;
+          if (typeof parsedPrices === 'string') {
+            try { parsedPrices = JSON.parse(parsedPrices); } catch (e) {}
+          }
+          if (Array.isArray(parsedPrices)) {
+            const rp = parsedPrices.find(
+              (p: any) =>
+                p.regionId === regionId ||
+                (p.regionId && p.regionId._id === regionId) ||
+                (p.regionId && p.regionId.id === regionId),
+            );
+            if (rp && rp.price !== undefined && rp.price !== null) {
+              amount = parseFloat(rp.price) || 0;
+              currency = rp.currency || 'USD';
+              isPaid = true;
             }
           }
+        }
 
-          // 2. Fallback to base price
-          if (!isPaid) {
-            const pricing = c.pricing;
-            if (pricing?.isPaid) {
-              isPaid = true;
-              amount = parseFloat(pricing.amount) || 0;
-            } else if ((c as any).price) {
-              isPaid = true;
-              amount = parseFloat((c as any).price) || 0;
-            }
+        // 2. Fallback to base price
+        if (!isPaid) {
+          const pricing = c.pricing;
+          if (pricing?.isPaid) {
+            isPaid = true;
+            amount = parseFloat(pricing.amount) || 0;
+          } else if ((c as any).price) {
+            isPaid = true;
+            amount = parseFloat((c as any).price) || 0;
           }
+        }
 
-          let paymentRecord = null;
-          if (isPaid && amount > 0) {
-            const dummyPaymentId = `DUMMY-${uuidv4()}`;
-            const payment = this.paymentRepository.create({
+        let paymentRecord = null;
+        if (isPaid && amount > 0) {
+          if (useStripe) {
+            const payment = payRepo.create({
               organizationId,
               studentId,
               courseId: c.id,
+              programId,
+              amount,
+              currency,
+              dummyPaymentId: undefined,
+              status: 'PENDING',
+              isPaid: false,
+              createdBy: studentId,
+            });
+            paymentRecord = await payRepo.save(payment);
+            pendingStripePayments.push({
+              paymentId: paymentRecord.id,
+              name: c.title || 'Course Enrollment',
+              amountMajor: amount,
+              currency,
+            });
+          } else {
+            const dummyPaymentId = `DUMMY-${uuidv4()}`;
+            const payment = payRepo.create({
+              organizationId,
+              studentId,
+              courseId: c.id,
+              programId,
               amount,
               currency,
               dummyPaymentId,
@@ -519,56 +748,123 @@ export class EnrollmentService {
               paidAt: new Date(),
               createdBy: studentId,
             });
-            paymentRecord = await this.paymentRepository.save(payment);
-            totalAmountPaid += amount;
+            paymentRecord = await payRepo.save(payment);
           }
+          totalAmountPaid += amount;
+        }
 
-          const courseEnrollment = this.enrollmentRepository.create({
+        const courseEnrollment = enrollRepo.create({
+          organizationId,
+          studentId,
+          courseId: c.id,
+          programId,
+          batchId: autoBatchId,
+          semesterId: c.semesterId || undefined,
+          paymentStatus: (isPaid && amount > 0) ? (useStripe ? 'PENDING' : 'PAID') : 'NOT_APPLICABLE',
+          source: 'SELF_ENROLL',
+          paymentModel: 'PAY_PER_COURSE',
+          expectedGraduationDate: undefined,
+          paymentId: paymentRecord ? paymentRecord.id : undefined,
+          expiresAt: undefined,
+        });
+        await enrollRepo.save(courseEnrollment);
+
+        await crsRepo.update(
+          { id: c.id, organizationId },
+          { enrolledCount: (c.enrolledCount || 0) + 1 },
+        );
+
+        enrollmentsCount++;
+      }
+
+      // 4b. Ensure student cyclic progress is initialized for this student and program
+      try {
+        let cyclicRecord = await cyclicRepo.findOne({
+          where: { organizationId, studentId, programId },
+        });
+        if (!cyclicRecord) {
+          cyclicRecord = cyclicRepo.create({
             organizationId,
             studentId,
-            courseId: c.id,
             programId,
             batchId: autoBatchId,
-            semesterId: c.semesterId || undefined,
-            paymentStatus: (isPaid && amount > 0) ? 'PAID' : 'NOT_APPLICABLE',
-            source: 'SELF_ENROLL',
-            paymentModel: 'PAY_PER_COURSE',
-            expectedGraduationDate: undefined,
-            paymentId: paymentRecord ? paymentRecord.id : undefined,
-            expiresAt: undefined,
+            currentCycleRound: 1,
+            currentSemesterNumber: 1,
+            passedCourseIds: JSON.stringify([]),
+            backlogCourseIds: JSON.stringify([]),
+            status: 'IN_PROGRESS',
           });
-          await this.enrollmentRepository.save(courseEnrollment);
-          
-          await this.courseRepository.update(
-            { id: c.id, organizationId },
-            { enrolledCount: (c.enrolledCount || 0) + 1 },
-          );
-          
-          enrollmentsCount++;
+          await cyclicRepo.save(cyclicRecord);
         }
-      }
-    }
+      } catch (e) {}
+    });
 
-    // 4b. Ensure student cyclic progress is initialized for this student and program
-    try {
-      let cyclicRecord = await this.cyclicProgressRepository.findOne({
-        where: { organizationId, studentId, programId },
-      });
-      if (!cyclicRecord) {
-        cyclicRecord = this.cyclicProgressRepository.create({
+    // P1: If Stripe is enabled and there are paid items, create Stripe Checkout session
+    if (useStripe && pendingStripePayments.length > 0) {
+      const secretKey = decryptSecret(paymentConfig.stripeSecretKeyEncrypted);
+      if (!secretKey) {
+        throw new BadRequestException('Stripe is enabled for this organization, but the Stripe secret key is not configured.');
+      }
+      const frontendBase = process.env.FRONTEND_URL || 'http://localhost:5175';
+      const session = await createStripeCheckoutSession({
+        secretKey,
+        lineItems: pendingStripePayments.map((p) => ({
+          name: p.name,
+          amountMajor: p.amountMajor,
+          currency: p.currency,
+        })),
+        successUrl: `${frontendBase}/student/programs/${programId}?payment=success`,
+        cancelUrl: `${frontendBase}/student/programs/${programId}?payment=cancelled`,
+        customerEmail: student?.email,
+        metadata: {
           organizationId,
           studentId,
           programId,
-          batchId: autoBatchId,
-          currentCycleRound: 1,
-          currentSemesterNumber: 1,
-          passedCourseIds: JSON.stringify([]),
-          backlogCourseIds: JSON.stringify([]),
-          status: 'IN_PROGRESS',
-        });
-        await this.cyclicProgressRepository.save(cyclicRecord);
-      }
-    } catch (e) {}
+          paymentIds: pendingStripePayments.map((p) => p.paymentId).join(','),
+        },
+      });
+
+      await this.paymentRepository.update(
+        { id: In(pendingStripePayments.map((p) => p.paymentId)) },
+        { stripeSessionId: session.id },
+      );
+
+      return {
+        success: true,
+        requiresCheckout: true,
+        checkoutUrl: session.url,
+        sessionId: session.id,
+        amount: totalAmountPaid,
+        enrollmentsCount,
+      };
+    }
+
+    // A11: Activity log for course enrollment & dummy payment
+    const enrolledTitles = coursesToEnrollIds
+      .map((cid) => courses.find((c) => c.id === cid)?.title)
+      .filter(Boolean);
+    if (enrolledTitles.length > 0) {
+      await logStudentActivity(
+        this.enrollmentRepository.manager,
+        organizationId,
+        studentId,
+        'ENROLLMENT',
+        `Enrolled in ${enrolledTitles.join(', ')}`,
+        { programId, courseIds: coursesToEnrollIds },
+        studentId,
+      );
+    }
+    if (totalAmountPaid > 0) {
+      await logStudentActivity(
+        this.enrollmentRepository.manager,
+        organizationId,
+        studentId,
+        'PAYMENT',
+        `Paid ${totalAmountPaid} for ${enrolledTitles.join(', ') || program.name || 'Program'}`,
+        { programId, amount: totalAmountPaid, provider: 'DUMMY' },
+        studentId,
+      );
+    }
 
     // 5. Notify student
     try {
@@ -769,8 +1065,8 @@ export class EnrollmentService {
       let programProgress = undefined;
       if (e.programId && !e.courseId) {
          const compCourses = completedCoursesMap[`${sId}_${e.programId}`] || 0;
-         const totSubjects = programsMap[e.programId]?.totalSubjects || 30;
-         programProgress = `${compCourses} / ${totSubjects}`;
+         const totSubjects = programsMap[e.programId]?.totalSubjects || 0;
+         programProgress = totSubjects > 0 ? `${compCourses} / ${totSubjects}` : `${compCourses}`;
       }
 
       return {
@@ -1036,7 +1332,7 @@ export class EnrollmentService {
 
     return mappedEnrollments.map((e) => {
       const completed = completedMap[e.programId] || 0;
-      const total = e.program.totalSubjects || 30;
+      const total = e.program.totalSubjects || 0;
       return {
         ...e,
         completedCourses: completed,
@@ -1064,6 +1360,12 @@ export class EnrollmentService {
       );
     }
 
+    if (enrollment.paymentStatus === 'PENDING') {
+      throw new BadRequestException(
+        'Payment is still pending for this course. Please complete checkout to unlock access.',
+      );
+    }
+
     if (enrollment.expiresAt && new Date() > enrollment.expiresAt) {
       await this.enrollmentRepository.update(
         { id: enrollment.id },
@@ -1076,9 +1378,12 @@ export class EnrollmentService {
   }
 
   private async determineBatchForRegion(organizationId: string, programId: string, regionId: string) {
-    // 1. Fetch Region Config for this program/region
+    // 1. Fetch Region Config for this program/region (M2: match by regionId first, fallback to regionName)
     const config = await this.regionConfigRepository.findOne({
-      where: { organizationId, programId, regionName: regionId }
+      where: [
+        { organizationId, programId, regionId },
+        { organizationId, programId, regionName: regionId },
+      ],
     });
 
     // If no config or rolling admissions (no fixed batches), return null batch
@@ -1128,6 +1433,13 @@ export class EnrollmentService {
       throw new NotFoundException('Program not found');
     }
 
+    // D1: Thesis-based programs (e.g. D.Min) do not buy semester courses
+    if ((program as any).programType === 'THESIS_BASED') {
+      throw new ForbiddenException(
+        'Thesis-based programs do not use semester course enrollment. Please submit your theses under My Theses.',
+      );
+    }
+
     // Check student's cyclic progress
     let cyclicProgress = await this.cyclicProgressRepository.findOne({
       where: { organizationId, studentId, programId },
@@ -1138,30 +1450,35 @@ export class EnrollmentService {
     const passedIds: string[] = cyclicProgress?.passedCourseIds ? JSON.parse(cyclicProgress.passedCourseIds) : [];
     const backlogIds: string[] = cyclicProgress?.backlogCourseIds ? JSON.parse(cyclicProgress.backlogCourseIds) : [];
 
-    // Fetch all semesters for this program
+    // A5: Fetch all semesters for this program ordered by semesterNumber
     const semesters = await this.semesterRepository.find({
       where: { organizationId, programId },
-      order: { createdAt: 'ASC' },
+      order: { semesterNumber: 'ASC', createdAt: 'ASC' },
     });
 
-    // Identify the active semester object
-    let activeSemester = semesters[activeSemesterNumber - 1] || semesters[0] || null;
+    // Identify the active semester object by semesterNumber
+    const activeSemester =
+      semesters.find((s) => Number(s.semesterNumber) === Number(activeSemesterNumber)) ||
+      semesters[activeSemesterNumber - 1] ||
+      semesters[0] ||
+      null;
 
     // Get mappings for all semesters
     const allMappings = await this.mappingRepository.find({
       where: { organizationId, programId },
     });
 
-    // Active semester course IDs
+    // S4: Active semester course IDs (both new and backlog subjects in this semester are open now)
     const activeSemesterCourseIds = activeSemester
       ? allMappings.filter((m) => m.semesterId === activeSemester.id).map((m) => m.courseId)
       : [];
 
-    // If cycle round > 1 and looping back to Sem 1, allow backlog courses too
     const allowedCourseIds = new Set<string>([...activeSemesterCourseIds]);
-    if (currentCycleRound > 1) {
-      for (const bId of backlogIds) {
-        allowedCourseIds.add(bId);
+    const semNumberByCourseId = new Map<string, number>();
+    for (const m of allMappings) {
+      const semObj = semesters.find((s) => s.id === m.semesterId);
+      if (semObj?.semesterNumber) {
+        semNumberByCourseId.set(String(m.courseId), Number(semObj.semesterNumber));
       }
     }
 
@@ -1185,24 +1502,27 @@ export class EnrollmentService {
       const isBacklog = backlogIds.includes(course.id);
       const isEnrolled = enrolledCourseIds.has(course.id);
 
-      // Resolve regional price
+      // Resolve regional price (S6: unified default currency USD)
       let effectivePrice = 0;
-      let currency = 'INR';
+      let currency = 'USD';
       if (regionId && course.regionalPrices) {
         try {
           let rpList = typeof course.regionalPrices === 'string' ? JSON.parse(course.regionalPrices) : course.regionalPrices;
           const matched = rpList.find((p: any) => p.regionId === regionId || p.regionId?.id === regionId || p.regionId?._id === regionId);
           if (matched) {
             effectivePrice = parseFloat(matched.price || matched.amount) || 0;
-            currency = matched.currency || 'INR';
+            currency = matched.currency || 'USD';
           }
         } catch (e) {}
       }
       if (!effectivePrice) {
         effectivePrice = parseFloat((course as any).price) || (course.pricing?.amount ? parseFloat(course.pricing.amount) : 0);
-        currency = course.pricing?.currency || 'INR';
+        currency = course.pricing?.currency || 'USD';
       }
 
+
+      const courseSemNum = semNumberByCourseId.get(String(course.id)) || activeSemesterNumber;
+      const isPastSemester = courseSemNum < activeSemesterNumber;
 
       return {
         id: course.id,
@@ -1220,11 +1540,14 @@ export class EnrollmentService {
           ? 'PASSED'
           : isEnrolled
           ? 'ENROLLED'
-          : isBacklog
-          ? 'BACKLOG'
           : isAllowedInActiveSem
-          ? 'AVAILABLE_TO_BUY'
+          ? (isBacklog ? 'BACKLOG_AVAILABLE' : 'AVAILABLE_TO_BUY')
+          : isPastSemester
+          ? 'CLOSED'
           : 'LOCKED_FUTURE_SEMESTER',
+        lockReason: !isAllowedInActiveSem && !isPassed && !isEnrolled
+          ? (isPastSemester ? 'Closed' : 'Upcoming semester')
+          : null,
       };
     });
 

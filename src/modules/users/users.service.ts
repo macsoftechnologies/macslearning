@@ -379,8 +379,19 @@ export class UsersService {
       }
     }
 
+    let programType = null;
+    if (user.programId) {
+      try {
+        const progRows = await this.dataSource.query(
+          `SELECT programType FROM programs WHERE id = ? LIMIT 1`,
+          [user.programId],
+        );
+        programType = progRows?.[0]?.programType || null;
+      } catch {}
+    }
+
     const { passwordHash, refreshTokens, ...safeUser } = user;
-    return { ...safeUser, organizationName, organizationSlug, organizationLogo, region };
+    return { ...safeUser, programType, organizationName, organizationSlug, organizationLogo, region };
   }
 
   async updateUser(userId: string, updateData: any, reqUser?: { userType: string; organizationId?: string; isSuperAdminEndpoint?: boolean }) {

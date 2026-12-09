@@ -53,6 +53,12 @@ export class SubjectLiveSession {
   @Column({ type: 'varchar', length: 500, nullable: true })
   meetingUrl: string;
 
+  @Column({ type: 'varchar', length: 120, nullable: true })
+  zoomMeetingId: string | null;
+
+  @Column({ type: 'text', nullable: true })
+  zoomHostUrl: string | null;
+
   @Column({ type: 'text', nullable: true })
   agenda: string;
 
